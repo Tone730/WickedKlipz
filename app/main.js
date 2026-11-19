@@ -4,7 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spa
 const {DURATIONS,DEFAULT_SETTINGS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
-app.setAppUserModelId('com.aerodevelopment.clips');
+app.setAppUserModelId('com.wickeddevelopment.clips');
 // Performance switches: keep the hidden capture worker painting, keep compositing on the GPU and
 // stop the Windows occlusion heuristic from throttling always-on-top / hidden windows.
 app.commandLine.appendSwitch('disable-features','CalculateNativeWinOcclusion');
@@ -16,7 +16,7 @@ app.commandLine.appendSwitch('enable-features','MediaRecorderUseMediaVideoEncode
 const pathBase=()=>app.getPath('userData');
 const settingsFile=()=>path.join(pathBase(),'settings.json');
 const catalogFile=()=>path.join(pathBase(),'clips.json');
-const outputDir=()=>{let d=settings.output||path.join(app.getPath('videos'),'Aero Clips');fs.mkdirSync(d,{recursive:true});return d};
+const outputDir=()=>{let d=settings.output||path.join(app.getPath('videos'),'Wicked Clips');fs.mkdirSync(d,{recursive:true});return d};
 const error=e=>e instanceof Error?e.message:String(e);
 function read(file,defaultValue){try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch{return defaultValue}}
 function write(file,data){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.tmp';fs.writeFileSync(tmp,JSON.stringify(data,null,2));fs.renameSync(tmp,file)}
@@ -26,7 +26,7 @@ function ffmpegPath(){if(app.isPackaged&&process.platform==='win32')return path.
 function verifyFFmpeg(){const bin=ffmpegPath();if(!bin||!fs.existsSync(bin))throw Error('Bundled FFmpeg could not be located. Rebuild the installer with BUILD_WINDOWS_INSTALLER.bat. The recorder never needs OBS or a separate FFmpeg installation.');return bin}
 let settings={...DEFAULT_SETTINGS},clips=[],win=null,captureWin=null,side=null,toast=null,tray=null,shouldQuit=false;
 let recording=false,engine=null,liveSource='',audioActive=false,processing=false,queue=Promise.resolve(),hotkeyStatuses={},savedLocks=new Set(),saveTasks=0;
-const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','AeroAudio.exe'):path.join(__dirname,'native','AeroAudio','publish','AeroAudio.exe');
+const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','WickedAudio.exe'):path.join(__dirname,'native','WickedAudio','publish','WickedAudio.exe');
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
@@ -36,7 +36,7 @@ function notice(title,body='',onScreen=true){send('notice',{title,body});if(sett
   if(onScreen&&settings.toastOverlay)showToast(title,body)
 }
 function makeWindow(){
-  win=new BrowserWindow({width:1480,height:920,minWidth:1050,minHeight:710,show:false,frame:false,backgroundColor:'#0c0b10',icon:icon(),title:'Aero Clips',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false}});
+  win=new BrowserWindow({width:1480,height:920,minWidth:1050,minHeight:710,show:false,frame:false,backgroundColor:'#0c0b10',icon:icon(),title:'Wicked Clips',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false}});
   win.loadFile('index.html');win.once('ready-to-show',()=>{if(!process.argv.includes('--hidden'))win.show()});
   // Important: destroying the heavy dashboard releases video decoders and renderer memory.
   // Capture runs in its own hidden renderer and continues in the Windows tray.
@@ -48,9 +48,9 @@ function makeWindow(){
 function makeCaptureWindow(){
   captureWin=new BrowserWindow({show:false,width:80,height:80,frame:false,skipTaskbar:true,paintWhenInitiallyHidden:true,backgroundColor:'#060607',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false,backgroundThrottling:false}});
   captureWin.loadFile('capture.html');
-  captureWin.webContents.on('render-process-gone',(_e,info)=>{recordStop().catch(()=>{});notice('Capture process exited','Aero Clips capture worker stopped ('+info.reason+'). Please restart the app.')});
+  captureWin.webContents.on('render-process-gone',(_e,info)=>{recordStop().catch(()=>{});notice('Capture process exited','Wicked Clips capture worker stopped ('+info.reason+'). Please restart the app.')});
 }
-function sendCapture(data){if(!captureWin||captureWin.isDestroyed())throw Error('Background capture process is not available. Restart Aero Clips.');captureWin.webContents.send('capture-command',data)}
+function sendCapture(data){if(!captureWin||captureWin.isDestroyed())throw Error('Background capture process is not available. Restart Wicked Clips.');captureWin.webContents.send('capture-command',data)}
 function openWindow(tab){if(!win||win.isDestroyed())makeWindow();win.show();win.focus();if(tab){if(win.webContents.isLoading())win.webContents.once('did-finish-load',()=>win?.webContents.send('show-tab',tab));else win.webContents.send('show-tab',tab)}}
 function sideBounds(open){const d=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()),r=d.workArea;return {x:Math.round(r.x+r.width-(open?397:0)),y:Math.round(r.y+20),width:386,height:Math.min(812,r.height-40)}}
 function makeSide(){side=new BrowserWindow({...sideBounds(false),frame:false,transparent:true,resizable:false,show:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#00000000',icon:icon(),webPreferences:{preload:path.join(__dirname,'preload.js'),nodeIntegration:false,contextIsolation:true,sandbox:false,backgroundThrottling:false}});side.loadFile('overlay.html');side.setContentProtection(true);side.on('closed',()=>side=null);side.webContents.on('did-finish-load',update)}
@@ -64,7 +64,7 @@ function showToast(title,body){const r=screen.getPrimaryDisplay().workArea;const
   if(!toast||toast.isDestroyed()){toast=new BrowserWindow({...bounds,transparent:true,frame:false,focusable:false,alwaysOnTop:true,skipTaskbar:true,resizable:false,webPreferences:{sandbox:true,nodeIntegration:false}});toast.setIgnoreMouseEvents(true,{forward:true});toast.setContentProtection(true)}
   else toast.setBounds(bounds);
   const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const html=`<html><body style="margin:0;background:transparent;font:14px Segoe UI,Arial;color:#fff"><div style="border:1px solid #9a3445;border-radius:17px;background:#171318ee;padding:15px 19px;box-shadow:0 10px 28px #0008"><b style="color:#ff536a;font-size:11px;letter-spacing:1.4px">● AERO CLIPS</b><div style="font-weight:700;margin-top:6px">${esc(title)}</div><div style="color:#b9aeb4;font-size:11px;margin-top:6px">${esc(body)}</div></div></body></html>`;
+  const html=`<html><body style="margin:0;background:transparent;font:14px Segoe UI,Arial;color:#fff"><div style="border:1px solid #9a3445;border-radius:17px;background:#171318ee;padding:15px 19px;box-shadow:0 10px 28px #0008"><b style="color:#ff536a;font-size:11px;letter-spacing:1.4px">● WICKED CLIPS</b><div style="font-weight:700;margin-top:6px">${esc(title)}</div><div style="color:#b9aeb4;font-size:11px;margin-top:6px">${esc(body)}</div></div></body></html>`;
   toast.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent(html));toast.showInactive();
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>{if(toast&&!toast.isDestroyed())toast.hide()},3400)}
 function keys(){globalShortcut.unregisterAll();const targets=[['clipHotkey','Save clip',()=>saveReplay().catch(e=>notice('Clip failed',error(e)))],['durationHotkey','Change duration',cycleDuration],['bufferHotkey','Start/stop',()=>requestCaptureToggle()],['overlayHotkey','Side panel',toggleSide]],seen=new Set(),statuses={};
@@ -72,13 +72,13 @@ function keys(){globalShortcut.unregisterAll();const targets=[['clipHotkey','Sav
 function requestCaptureToggle(){try{sendCapture({action:'toggle'})}catch(e){notice('Capture control failed',error(e))}}
 function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settings.duration=DURATIONS[(index+1)%DURATIONS.length];write(settingsFile(),settings);update();notice('Replay length changed',fmt(settings.duration),false)}
 let rebuildTray=()=>{};
-function makeTray(){tray=new Tray(icon());tray.setToolTip('Aero Clips — Standalone instant replays');rebuildTray=()=>tray.setContextMenu(Menu.buildFromTemplate([
-  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:'Open Aero Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
+function makeTray(){tray=new Tray(icon());tray.setToolTip('Wicked Clips — Standalone instant replays');rebuildTray=()=>tray.setContextMenu(Menu.buildFromTemplate([
+  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
   {type:'separator'},{label:'Open Clip Folder',click:()=>shell.openPath(outputDir())},{label:'Quit',click:()=>{shouldQuit=true;app.quit()}}
   ]));rebuildTray();tray.on('click',toggleSide);tray.on('double-click',()=>openWindow())}
-async function sources(){const raw=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});return raw.filter(s=>s.id.startsWith('screen:')||!(/aero clips/i.test(s.name))).map(s=>({id:s.id,name:s.name,kind:s.id.startsWith('screen:')?'desktop':'game'}))}
+async function sources(){const raw=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});return raw.filter(s=>s.id.startsWith('screen:')||!(/wicked clips/i.test(s.name))).map(s=>({id:s.id,name:s.name,kind:s.id.startsWith('screen:')?'desktop':'game'}))}
 function setCaptureHandler(){session.defaultSession.setDisplayMediaRequestHandler(async(_request,callback)=>{try{const sourceList=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});
-  const desired=sourceList.find(s=>s.id===settings.captureSourceId)||sourceList.find(s=>s.name===settings.captureSourceName)||(settings.captureSourceId?null:sourceList.find(s=>settings.captureMode==='desktop'?s.id.startsWith('screen:'):!s.id.startsWith('screen:')&&!/aero clips/i.test(s.name)));
+  const desired=sourceList.find(s=>s.id===settings.captureSourceId)||sourceList.find(s=>s.name===settings.captureSourceName)||(settings.captureSourceId?null:sourceList.find(s=>settings.captureMode==='desktop'?s.id.startsWith('screen:'):!s.id.startsWith('screen:')&&!/wicked clips/i.test(s.name)));
   if(!desired)throw Error('Selected capture source is unavailable; choose a different display or game window.');liveSource=desired.name;callback({video:desired,audio:process.platform==='win32'&&['system','both'].includes(settings.audioMode)&&!nativeAudioAvailable()?'loopback':undefined});update();
   }catch(e){console.error('Capture source failure:',error(e));callback(null)}},{useSystemPicker:false})}
 function recordDir(){const base=path.join(pathBase(),'buffer');fs.mkdirSync(base,{recursive:true});return base}
@@ -86,7 +86,7 @@ async function recordStart(container='webm'){
   if(engine)throw Error('Replay is already starting or active.');verifyFFmpeg();
   const dir=path.join(recordDir(),`session_${Date.now()}`);fs.mkdirSync(dir,{recursive:true});
   const useNative=nativeAudioAvailable()&&['system','both'].includes(settings.audioMode);
-  if(!useNative&&settings.audioDeviceId!=='default'&&['system','both'].includes(settings.audioMode))throw Error('Selected output needs AeroAudio.exe. Build the Windows native audio helper first or choose Windows default.');
+  if(!useNative&&settings.audioDeviceId!=='default'&&['system','both'].includes(settings.audioMode))throw Error('Selected output needs WickedAudio.exe. Build the Windows native audio helper first or choose Windows default.');
   backend=useNative?'wasapi-device':'electron-default';
   const inputFormat=container==='mp4'?'mp4':container==='matroska'?'matroska':'webm';
   const args=['-hide_banner','-loglevel','warning','-fflags','+genpts','-f',inputFormat,'-i','pipe:0'];
@@ -102,7 +102,7 @@ async function recordStart(container='webm'){
   child.stderr.on('data',b=>{ctx.stderr=(ctx.stderr+b.toString()).slice(-3000)});
   child.on('error',e=>{ctx.alive=false;recording=false;audioActive=false;notice('Capture engine failed',error(e));if(engine===ctx)engine=null;update()});
   child.on('close',code=>{ctx.alive=false;recording=false;audioActive=false;if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();if(engine===ctx)engine=null;if(!ctx.stopping&&code!==0)notice('Recording stopped unexpectedly',ctx.stderr.slice(-220)||`FFmpeg returned ${code}.`);update()});
-  child.stdin.on('error',e=>{if(!ctx.stopping)console.warn('Aero capture stdin:',error(e))});
+  child.stdin.on('error',e=>{if(!ctx.stopping)console.warn('Wicked capture stdin:',error(e))});
   if(useNative){
     const helper=spawn(audioPath(),['capture',settings.audioDeviceId||'default'],{stdio:['ignore','pipe','pipe'],windowsHide:true});ctx.audioChild=helper;let audioErrors='';
     helper.stdout.on('data',chunk=>{if(!ctx.alive||!ctx.child.stdio[3]?.writable)return;const input=ctx.child.stdio[3];if(input.writableLength>1048576){ctx.bytesDropped+=chunk.length;return}try{input.write(chunk)}catch{}});
@@ -133,7 +133,7 @@ async function durationOf(file){try{await ffmpeg(['-i',file]);}catch(e){const m=
 async function saveReplay(){const ctx=engine;if(!ctx||!recording)throw Error('Start the replay buffer before saving a clip.');const segments=selectSegments(listSegments(ctx.dir),settings.duration,Date.now(),true);if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
   const wanted=settings.duration;saveTasks++;update();notice('Replay captured',`Saving up to ${fmt(wanted)} in the background…`,false);
   const ext=ctx.container==='webm'?'webm':'mkv',muxer=ctx.container==='webm'?'webm':'matroska';
-  const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Aero_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
+  const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Wicked_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
     try{paths=selectSegments(listSegments(ctx.dir),wanted,Date.now(),!!engine).map(x=>x.path);if(!paths.length)throw Error('No complete replay segments yet. Try saving again in a few seconds.');for(const p of paths)savedLocks.add(p);fs.writeFileSync(manifest,concatListContent(paths),'utf8');
       // Fast stream copy. A few seconds of segment-boundary tolerance may remain; never re-encode gameplay while capturing.
       await ffmpeg(['-y','-f','concat','-safe','0','-i',manifest,'-map','0:v:0','-map','0:a?','-c','copy','-f',muxer,out]);
@@ -143,7 +143,7 @@ async function saveReplay(){const ctx=engine;if(!ctx||!recording)throw Error('St
       if(measured>wanted+2){try{
         await ffmpeg(['-y','-sseof',`-${wanted}`,'-i',out,'-map','0:v:0','-map','0:a?','-c','copy','-f',muxer,trimmed]);
         if(fs.existsSync(trimmed)&&fs.statSync(trimmed).size>1500){fs.unlinkSync(out);fs.renameSync(trimmed,out)}
-      }catch(e){console.warn('Aero Clips: unable to trim exactly to replay length:',error(e))}finally{try{fs.unlinkSync(trimmed)}catch{}}}
+      }catch(e){console.warn('Wicked Clips: unable to trim exactly to replay length:',error(e))}finally{try{fs.unlinkSync(trimmed)}catch{}}}
       const seconds=Math.min(wanted,measured)||Math.min(wanted,Math.max(1,Math.round((Date.now()-ctx.started)/1000)));
       const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:seconds,kind:'original'});
       notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);return item;
@@ -196,7 +196,7 @@ function startUpdates(){
   updater=createUpdater({
     onStatus:status=>send('update',status),
     onReady:async status=>{
-      const options={type:'info',title:'Aero Clips update ready',message:`Aero Clips ${status.version} is ready to install.`,detail:(status.notes||'Restart to finish updating. Your clips, settings and hotkeys are kept.').slice(0,1400),buttons:['Restart & install','Later'],defaultId:0,cancelId:1,noLink:true};
+      const options={type:'info',title:'Wicked Clips update ready',message:`Wicked Clips ${status.version} is ready to install.`,detail:(status.notes||'Restart to finish updating. Your clips, settings and hotkeys are kept.').slice(0,1400),buttons:['Restart & install','Later'],defaultId:0,cancelId:1,noLink:true};
       try{
         const answer=win&&!win.isDestroyed()?await dialog.showMessageBox(win,options):await dialog.showMessageBox(options);
         if(answer.response===0&&updater)updater.install();
@@ -206,7 +206,7 @@ function startUpdates(){
   updater.start();
 }
 app.whenReady().then(()=>{
-  if(process.platform!=='win32')console.warn('Aero Clips is intended for Windows; video capture/audio loopback needs Windows validation.');
+  if(process.platform!=='win32')console.warn('Wicked Clips is intended for Windows; video capture/audio loopback needs Windows validation.');
   if(!app.requestSingleInstanceLock()){app.quit();return}
   app.on('second-instance',()=>openWindow());settings=normalizeSettings(DEFAULT_SETTINGS,read(settingsFile(),{}));clips=read(catalogFile(),[]).filter(c=>c&&typeof c.path==='string');
   setCaptureHandler();makeCaptureWindow();if(!process.argv.includes('--hidden'))makeWindow();
@@ -216,18 +216,18 @@ app.whenReady().then(()=>{
     callback(trusted&&['display-capture','media'].includes(permission));
   });
   makeTray();keys();setInterval(prune,3000).unref();app.on('activate',()=>openWindow());startUpdates();
-}).catch(e=>{dialog.showErrorBox('Aero Clips',error(e));app.quit()});
+}).catch(e=>{dialog.showErrorBox('Wicked Clips',error(e));app.quit()});
 app.on('before-quit',()=>{shouldQuit=true;if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{}}});app.on('will-quit',()=>globalShortcut.unregisterAll());app.on('window-all-closed',()=>{});
 function outputDevices(){return new Promise(resolve=>{
-  if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture needs the AeroAudio helper included in a Windows build.'});return}
+  if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture needs the WickedAudio helper included in a Windows build.'});return}
   const proc=spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']});let data='',err='';const timeout=setTimeout(()=>{proc.kill();resolve({available:false,devices:[],note:'Audio device lookup timed out.'})},5000);
   proc.stdout.on('data',b=>{data=(data+b.toString()).slice(0,100000)});proc.stderr.on('data',b=>{err=(err+b.toString()).slice(-500)});
   proc.on('error',e=>{clearTimeout(timeout);resolve({available:false,devices:[],note:error(e)})});proc.on('close',code=>{clearTimeout(timeout);try{const parsed=JSON.parse(data);if(code!==0||!Array.isArray(parsed.devices))throw Error(err||'Invalid audio device response');resolve({available:true,devices:[{id:'default',name:'Follow Windows default playback output',default:true},...parsed.devices],note:'WASAPI loopback captures playback from the selected output device.'})}catch(e){resolve({available:false,devices:[],note:error(e)})}})
 })}
 ipcMain.handle('state',()=>state());ipcMain.handle('sources',()=>sources());
 ipcMain.handle('audio-devices',()=>outputDevices());
-ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mode))return 'browser';if(id!=='default'&&!nativeAudioAvailable())throw Error('Selected audio output requires the bundled Windows AeroAudio helper.');return nativeAudioAvailable()?'native':'browser'});
-ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Aero Clips capture',String(details).slice(0,280))});
+ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mode))return 'browser';if(id!=='default'&&!nativeAudioAvailable())throw Error('Selected audio output requires the bundled Windows WickedAudio helper.');return nativeAudioAvailable()?'native':'browser'});
+ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Wicked Clips capture',String(details).slice(0,280))});
 
 ipcMain.handle('capture-reconfigure',(_ev,patch)=>reconfigureCapture(patch||{}));
 ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});

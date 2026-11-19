@@ -1,8 +1,8 @@
 {
-  "name": "aero-clips",
-  "version": "0.8.3",
+  "name": "wicked-clips",
+  "version": "1.0.0",
   "private": true,
-  "description": "Aero Clips — standalone Windows recording and replay, auto-start instant replay, fully independent side panel and Discord MP4 export",
+  "description": "Wicked Clips — standalone Windows recording and replay, auto-start instant replay, fully independent side panel and Discord MP4 export",
   "main": "main.js",
   "dependencies": {
     "electron-updater": "^6.8.11",

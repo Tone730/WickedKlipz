@@ -1,5 +1,5 @@
 param(
-  [string]$InstallDir = 'C:\Program Files\Aero Clips',
+  [string]$InstallDir = 'C:\Program Files\Wicked Clips',
   [string]$PackedDir  = (Join-Path $PSScriptRoot '..\dist-packed')
 )
 
@@ -37,4 +37,4 @@ if (Test-Path $newUnpacked) {
 
 Write-Host "Patched $resources"
 Write-Host "Backup of previous build: $backup"
-Write-Host 'Restart Aero Clips (and its tray process) to load the change.'
+Write-Host 'Restart Wicked Clips (and its tray process) to load the change.'

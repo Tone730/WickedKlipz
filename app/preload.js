@@ -1,5 +1,5 @@
 'use strict';const {contextBridge,ipcRenderer}=require('electron');const call=(channel,...args)=>ipcRenderer.invoke(channel,...args);
-contextBridge.exposeInMainWorld('aero',{
+contextBridge.exposeInMainWorld('wicked',{
   state:()=>call('state'),sources:()=>call('sources'),audioDevices:()=>call('audio-devices'),audioBackend:(mode,id)=>call('audio-backend',mode,id),captureWarning:details=>ipcRenderer.send('capture-warning',details),settings:patch=>call('settings',patch),
   start:container=>call('record-start',container),ready:meta=>call('record-ready',meta),stop:()=>call('record-stop'),toggleCapture:()=>call('toggle-capture'),reconfigure:patch=>call('capture-reconfigure',patch),completeReconfigure:payload=>ipcRenderer.send('capture-reconfigure-done',payload),chunk:data=>ipcRenderer.send('record-chunk',data),save:()=>call('save'),
   clips:()=>call('clips'),clipUrl:id=>call('clip-url',id),showClip:id=>call('open-clip',id),highlights:id=>call('highlights',id),exportClip:(id,mb,trim)=>call('export',id,mb,trim),deleteClip:id=>call('delete-clip',id),updateStatus:()=>call('update-status'),checkUpdates:()=>call('update-check'),installUpdate:()=>call('update-install'),openUrl:url=>call('open-url',url),

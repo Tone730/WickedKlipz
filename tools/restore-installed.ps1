@@ -1,5 +1,5 @@
 param(
-  [string]$InstallDir = 'C:\Program Files\Aero Clips'
+  [string]$InstallDir = 'C:\Program Files\Wicked Clips'
 )
 
 $ErrorActionPreference = 'Stop'

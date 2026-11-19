@@ -1,6 +1,6 @@
-appId: com.aerodevelopment.clips
-productName: Aero Clips
-copyright: Copyright © Aero Development
+appId: com.wickeddevelopment.clips
+productName: Wicked Clips
+copyright: Copyright © Wicked Development
 
 directories:
   app: app
@@ -28,8 +28,8 @@ nsis:
   oneClick: false
   perMachine: true
   allowToChangeInstallationDirectory: true
-  artifactName: "AeroClips-Setup-${version}.${ext}"
+  artifactName: "WickedClips-Setup-${version}.${ext}"
 
 publish:
   provider: generic
-  url: https://github.com/cameronjamari68-cell/aero-clips/releases/latest/download
+  url: https://github.com/wicked-development/wicked-clips/releases/latest/download

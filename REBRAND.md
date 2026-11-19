@@ -1,0 +1,77 @@
+# Wicked Clips 1.0.0 — rebrand & enhancement record
+
+Status: **WORKING COPY — under test. Safepoints have NOT been promoted.**
+
+## Safepoint discipline
+
+| Path | Role | State |
+|---|---|---|
+| `C:\Users\Wick\AeroClips-RE` | SAFEPOINT A — pristine recovered 0.8.3 | untouched |
+| `C:\Users\Wick\WickedClips-SAFEPOINT` | SAFEPOINT B — byte-for-byte mirror of A | untouched |
+| `C:\Users\Wick\WickedClips` | WORKING COPY — every change lives here | active |
+
+Nothing is copied back to either safepoint until the full checklist below passes.
+If the working build fails, delete `C:\Users\Wick\WickedClips` and restore it from
+SAFEPOINT B — the original, known-good application is always available.
+
+## What changed
+
+### Branding (complete)
+- Product name: **Aero Clips → Wicked Clips**, version **0.8.3 → 1.0.0**.
+- App identity: `com.aerodevelopment.clips` → `com.wickeddevelopment.clips`.
+- All UI copy, window titles, tray tooltips, notifications, toasts, error messages,
+  onboarding/guide text and section eyebrows rebranded (150+ occurrences across
+  `main.js`, `renderer.js`, `capture.js`, `overlay.js`, all HTML/CSS).
+- Side panel title: **Wicked Clips — Side Command Center**; in-app logo words
+  **WICKED / CLIPS**; rail monogram **AC → WC**.
+- Context bridge: `window.aero` → `window.wicked` (all renderers and preload).
+- User-data / settings folder follows the new app name: `%APPDATA%\wicked-clips`.
+  Favorite clips key: `wicked-clip-favorites`. Saved clip prefix: `Wicked_...`.
+- Native audio helper filename: `AeroAudio.exe` → `WickedAudio.exe`
+  (binary content unchanged; only the shipped name and code paths changed).
+- Update feed: points at `wicked-development/wicked-clips` releases instead of the
+  original publisher. No release exists yet, so the UI correctly reports
+  "no releases yet"; set up your own release channel before publishing.
+- Build artifact: `WickedClips-Setup-1.0.0.exe`.
+- Icon: regenerated `assets/icon.ico` in the original visual language (rounded
+  dark tile, red-to-pink gradient rim, top-left accent arc) with the letter **A
+  replaced by W**. Multi-resolution: 16/32/48/64/128/256 px.
+
+Functional behaviour was intentionally preserved — same capture engine, IPC
+channels, hotkeys, replay segments, export pipeline and settings model.
+
+### Enhancements added
+1. **Rename clips** — new Rename button in Library → Preview & Export. Renames
+   the file on disk and in the catalog, strips illegal path characters, and adds
+   a `_2` suffix on collisions so nothing is ever overwritten.
+2. **Low-disk protection** — saving is refused when the clip drive has under
+   512 MB free, with a clear message. The rolling buffer keeps recording.
+3. **Live storage readout** — dashboard footer shows free drive space and total
+   library size; turns red below 2 GB. Tray tooltip shows clip count and replay length.
+4. **Non-blocking buffer cleanup** — segment pruning moved from synchronous
+   `statSync`/`unlinkSync` on the main thread to an async, overlap-guarded pass.
+5. **Background-throttling switches** — the hidden capture renderer and side
+   panel are no longer deprioritised when covered by a game.
+6. **Cached process metrics** — `app.getAppMetrics()` is now sampled at most
+   every 2 seconds instead of on every state broadcast.
+
+## Verification checklist (before promoting safepoints)
+
+- [ ] `npm install` in the working copy (pinned Electron 45.2.3 / asar 4.3.2)
+- [ ] `npm run verify` — source tree integrity
+- [ ] `npm run pack` — `dist-packed/app.asar` + unpacked FFmpeg
+- [ ] `npx electron -e "..."` — `ffmpeg-static` resolves inside the packed ASAR
+- [ ] `npm run dev` — dashboard opens, branding/logo visible, no console errors
+- [ ] Start replay buffer, save a clip, confirm `Wicked_...` filename
+- [ ] Rename that clip, confirm both filename and library update
+- [ ] Export a Discord MP4, trim a clip, scan highlights, toggle side panel
+- [ ] Tray tooltip and footer storage readout update correctly
+- [ ] `npm run dist` — installer builds as `WickedClips-Setup-1.0.0.exe`
+- [ ] Install the built installer and repeat the smoke test
+
+Only when **all** boxes are ticked: copy the verified `app/`, `bin/`, config and
+tools into both safepoints and record the new hashes here.
+
+## Promotion record
+
+_Intentionally empty. Do not fill in until the checklist is complete._

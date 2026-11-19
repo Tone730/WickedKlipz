@@ -8,6 +8,10 @@ app.setAppUserModelId('com.wickeddevelopment.clips');
 // Performance switches: keep the hidden capture worker painting, keep compositing on the GPU and
 // stop the Windows occlusion heuristic from throttling always-on-top / hidden windows.
 app.commandLine.appendSwitch('disable-features','CalculateNativeWinOcclusion');
+// Keep the hidden MediaRecorder renderer and the side panel at full speed even
+// when they are covered by a game or minimized by the user.
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('enable-zero-copy');
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('force_high_performance_gpu');
@@ -21,6 +25,18 @@ const error=e=>e instanceof Error?e.message:String(e);
 function read(file,defaultValue){try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch{return defaultValue}}
 function write(file,data){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.tmp';fs.writeFileSync(tmp,JSON.stringify(data,null,2));fs.renameSync(tmp,file)}
 function unique(file){let i=2,result=file;while(fs.existsSync(result)){const p=path.parse(file);result=path.join(p.dir,p.name+'_'+i+++p.ext)}return result}
+// Free bytes on the drive that holds the clip folder. null means "unknown",
+// in which case the safety check is skipped instead of blocking a valid save.
+function freeBytes(file){try{const st=fs.statfsSync?fs.statfsSync(path.dirname(file)):null;return st?st.bavail*st.bsize:null}catch{return null}}
+let metricsCache={at:0,memoryMB:null,diskFreeMB:null};
+function metrics(){
+  const now=Date.now();
+  if(now-metricsCache.at<2000)return metricsCache;
+  let memoryMB=null;try{memoryMB=Math.round(app.getAppMetrics().reduce((sum,m)=>sum+(m.memory?.workingSetSize||0),0)/1024)}catch{}
+  const disk=freeBytes(path.join(outputDir(),'.probe'));
+  metricsCache={at:now,memoryMB,diskFreeMB:disk===null?null:Math.round(disk/1048576)};
+  return metricsCache;
+}
 function icon(){return path.join(__dirname,'assets','icon.ico')}
 function ffmpegPath(){if(app.isPackaged&&process.platform==='win32')return path.join(process.resourcesPath,'bin','ffmpeg.exe');return require('ffmpeg-static')}
 function verifyFFmpeg(){const bin=ffmpegPath();if(!bin||!fs.existsSync(bin))throw Error('Bundled FFmpeg could not be located. Rebuild the installer with BUILD_WINDOWS_INSTALLER.bat. The recorder never needs OBS or a separate FFmpeg installation.');return bin}
@@ -30,8 +46,8 @@ const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','Wicked
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
-function state(){let memoryMB=null;try{memoryMB=Math.round(app.getAppMetrics().reduce((sum,m)=>sum+(m.memory?.workingSetSize||0),0)/1024)}catch{}return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB,audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Dedicated capture worker • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath()))}}
-function update(){send('state',state());rebuildTray()}
+function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Dedicated capture worker • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath()))}}
+function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`)}
 function notice(title,body='',onScreen=true){send('notice',{title,body});if(settings.notifications&&Notification.isSupported())try{new Notification({title,body,icon:icon(),silent:false}).show()}catch{}
   if(onScreen&&settings.toastOverlay)showToast(title,body)
 }
@@ -120,7 +136,23 @@ function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive)re
   try{ctx.child.stdin.write(buf)}catch(e){console.warn('Chunk write failed:',error(e))}}
 function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');recording=true;liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();notice('Instant replay is live',`${settings.fps} FPS • ${settings.resolution} • up to 5m rolling buffer`,false);return true}
 async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;recording=false;audioActive=false;engine=null;try{ctx.audioChild?.kill()}catch{};try{ctx.child.stdio[3]?.end()}catch{};try{ctx.child.stdin.end()}catch{}update();return true}
-function prune(){const ctx=engine;if(!ctx)return;for(const s of staleSegments(listSegments(ctx.dir),Date.now(),335000,savedLocks)){try{fs.unlinkSync(s.path)}catch{}}}
+// Non-blocking rolling-buffer cleanup. The original synchronous version walked
+// every segment with statSync/unlinkSync on the main thread every 3 seconds,
+// which could stutter the dashboard during long sessions.
+let pruning=false;
+async function prune(){
+  const ctx=engine;if(!ctx||pruning)return;pruning=true;
+  try{
+    const names=await fs.promises.readdir(ctx.dir);
+    const segments=await Promise.all(names.filter(n=>/^seg_\d{9}\.mkv$/.test(n)).sort().map(async name=>{
+      const file=path.join(ctx.dir,name);
+      try{const st=await fs.promises.stat(file);return {path:file,mtime:st.mtimeMs,size:st.size}}catch{return null}
+    }));
+    for(const s of staleSegments(segments.filter(Boolean),Date.now(),335000,savedLocks)){
+      try{await fs.promises.unlink(s.path)}catch{}
+    }
+  }catch{}finally{pruning=false}
+}
 function catalog(item){clips.unshift(item);write(catalogFile(),clips);send('library',listClips());return item}
 
 function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers})=>({id,name,size,created,duration,kind,markers:markers||[]}))}
@@ -130,7 +162,13 @@ function ffmpeg(args,{progress}={}){verifyFFmpeg();return new Promise((resolve,r
     cmd.on('error',e=>{if(!settled){settled=true;reject(Error('Cannot start bundled FFmpeg: '+error(e)))}});
     cmd.on('close',code=>{if(settled)return;settled=true;code===0?resolve(lines.join('')):reject(Error('FFmpeg exited with code '+code+': '+lines.join('').slice(-850)))})})}
 async function durationOf(file){try{await ffmpeg(['-i',file]);}catch(e){const m=error(e).match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);if(m)return +m[1]*3600+ +m[2]*60+ +m[3]}return 0}
-async function saveReplay(){const ctx=engine;if(!ctx||!recording)throw Error('Start the replay buffer before saving a clip.');const segments=selectSegments(listSegments(ctx.dir),settings.duration,Date.now(),true);if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
+async function saveReplay(){
+  const ctx=engine;if(!ctx||!recording)throw Error('Start the replay buffer before saving a clip.');
+  // Refuse to start a save on a nearly full drive: a truncated clip is worse
+  // than a clear warning, and the rolling buffer keeps recording meanwhile.
+  const target=path.join(outputDir(),'.space-probe');const free=freeBytes(target);
+  if(free!==null&&free<512*1048576)throw Error('Less than 512 MB free in the clip folder. Free some space, then save again.');
+  const segments=selectSegments(listSegments(ctx.dir),settings.duration,Date.now(),true);if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
   const wanted=settings.duration;saveTasks++;update();notice('Replay captured',`Saving up to ${fmt(wanted)} in the background…`,false);
   const ext=ctx.container==='webm'?'webm':'mkv',muxer=ctx.container==='webm'?'webm':'matroska';
   const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Wicked_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
@@ -233,7 +271,21 @@ ipcMain.handle('capture-reconfigure',(_ev,patch)=>reconfigureCapture(patch||{}))
 ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
 ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
 ipcMain.handle('clips',()=>listClips());ipcMain.handle('clip-url',(_e,id)=>pathToFileURL(safeClip(id).path).href);ipcMain.handle('open-clip',(_e,id)=>shell.showItemInFolder(safeClip(id).path));ipcMain.handle('export',(_e,id,mb,trim)=>runExport(safeClip(id),Math.max(8,Math.min(500,+mb||settings.discordMB)),trim));
-ipcMain.handle('highlights',(_e,id)=>findAudioHighlights(id));ipcMain.handle('delete-clip',async(_e,id)=>{const c=safeClip(id);const response=await dialog.showMessageBox(win,{message:'Delete this clip permanently?',detail:c.name,buttons:['Cancel','Delete'],defaultId:0,cancelId:0});if(response.response!==1)return false;fs.unlinkSync(c.path);clips=clips.filter(x=>x.id!==id);write(catalogFile(),clips);send('library',listClips());return true});
+ipcMain.handle('highlights',(_e,id)=>findAudioHighlights(id));
+// Rename a saved clip on disk and in the catalog. Illegal path characters are
+// stripped and collisions get a _2 suffix, so a rename can never overwrite
+// another clip or escape the output folder.
+ipcMain.handle('rename-clip',(_e,id,name)=>{
+  const c=safeClip(id);
+  const base=String(name??'').trim().replace(/[<>:"\/\\|?*\x00-\x1f]/g,'').replace(/\s+/g,' ').slice(0,120);
+  if(!base)throw Error('Enter a name for this clip.');
+  const target=unique(path.join(path.dirname(c.path),base+path.extname(c.path)));
+  fs.renameSync(c.path,target);
+  c.path=target;c.name=path.basename(target);
+  write(catalogFile(),clips);send('library',listClips());
+  return {id:c.id,name:c.name};
+});
+ipcMain.handle('delete-clip',async(_e,id)=>{const c=safeClip(id);const response=await dialog.showMessageBox(win,{message:'Delete this clip permanently?',detail:c.name,buttons:['Cancel','Delete'],defaultId:0,cancelId:0});if(response.response!==1)return false;fs.unlinkSync(c.path);clips=clips.filter(x=>x.id!==id);write(catalogFile(),clips);send('library',listClips());return true});
 ipcMain.handle('choose-folder',async()=>{const p=await dialog.showOpenDialog(side?.isVisible()?side:win,{properties:['openDirectory','createDirectory']});return p.canceled?null:p.filePaths[0]});ipcMain.handle('open-folder',()=>shell.openPath(outputDir()));
 ipcMain.handle('side',()=>toggleSide());ipcMain.handle('side-hide',()=>slide(false));ipcMain.handle('toggle-capture',()=>{requestCaptureToggle();return true});ipcMain.handle('window',(_e,action)=>{if(action==='minimize')win.minimize();else if(action==='hide'){const target=win;win=null;target.destroy()}else if(action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();else if(action==='show')openWindow();else if(action==='library')openWindow('library');else if(action==='settings')openWindow('settings')});
 ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev'});

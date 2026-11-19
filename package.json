@@ -2,7 +2,7 @@
   "name": "wicked-clips-dev",
   "version": "1.0.0",
   "private": true,
-  "description": "Development workspace for Wicked Clips 1.0.0, rebranded from the recovered Aero Clips 0.8.3 application",
+  "description": "Development workspace for Wicked Clips 1.0.0, rebranded and enhanced from the recovered 0.8.3 application",
   "scripts": {
     "dev": "electron app",
     "pack": "node tools/pack-asar.js",

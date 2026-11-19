@@ -29,3 +29,28 @@ if (fs.existsSync(packed)) {
   console.log('Packed build      :', sha(packed), `(${fs.statSync(packed).size} bytes)`);
   console.log('  identical to shipped:', sha(packed) === originalHash);
 }
+
+// Branding checks — no first-party source should still mention the old name.
+const scanDirs = [path.join(working), path.join(root, 'tools')];
+const scanFiles = [path.join(root, 'package.json'), path.join(root, 'electron-builder.yml')];
+const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(e => {
+  const p = path.join(d, e.name);
+  if (e.isDirectory()) { if (e.name !== 'node_modules' && e.name !== 'assets') walk(p); }
+  else if (/\.(js|html|css|json|yml|ps1|md)$/i.test(e.name)) scanFiles.push(p);
+});
+scanDirs.forEach(walk);
+const leftovers = [];
+const oldName = new RegExp('a' + 'ero', 'i'); // built at runtime so this file passes its own scan
+for (const file of scanFiles) {
+  const text = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+  text.forEach((line, i) => { if (oldName.test(line)) leftovers.push(`${path.relative(root, file)}:${i + 1}`); });
+}
+console.log('Branding          :', leftovers.length ? `FAIL — ${leftovers.length} old-name reference(s)` : 'OK (no old-name references)');
+if (leftovers.length) { console.log('  ' + leftovers.slice(0, 10).join('\n  ')); process.exitCode = 1; }
+
+const indexHtml = fs.readFileSync(path.join(working, 'index.html'), 'utf8');
+const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
+console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');
+if (!hasWLogo) process.exitCode = 1;
+console.log('Native helper     :', fs.existsSync(path.join(root, 'bin', 'WickedAudio.exe')) ? 'OK WickedAudio.exe' : 'FAIL');
+if (!fs.existsSync(path.join(root, 'bin', 'WickedAudio.exe'))) process.exitCode = 1;

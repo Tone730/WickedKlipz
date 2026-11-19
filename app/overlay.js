@@ -15,7 +15,22 @@ function render(s){if(!s?.settings)return;state=s;const ready=!!s.recording;
   $('memoryUsage').textContent=Number.isFinite(s.memoryMB)?`${s.memoryMB} MB Electron · v1.0`:'V1.0';
   $('clipKey').textContent=keyLabel(s.settings.clipHotkey);$('panelKey').textContent=keyLabel(s.settings.overlayHotkey);
   for(const b of $('lengths').querySelectorAll('button'))b.classList.toggle('active',Number(b.dataset.s)===s.settings.duration);
+  paintSidePresets();
   if(!configDirty)syncConfig(s.settings);
+}
+// Live capture telemetry, pushed from the worker through the main process once a second.
+function renderHealth(h){const on=!!h?.active;
+  $('sideFps').textContent=on&&h.fps?String(h.fps):'—';
+  $('sideBitrate').textContent=on&&h.kbps!=null?h.kbps+'k':'—';
+  $('sideEncoder').textContent=on?(h.encoder||'—'):'—';
+  $('sideLag').textContent=on?`${h.backlogMB||0}M/${h.dropped||0}`:'—';
+  $('sideHealth').classList.toggle('idle',!on);
+}
+function activeSidePreset(){const s=state?.settings;if(!s)return '';for(const [key,p] of Object.entries(state?.presets||{}))if(s.resolution===p.resolution&&s.fps===p.fps&&s.quality===p.quality)return key;return ''}
+function paintSidePresets(){for(const b of $('sidePresets').querySelectorAll('button'))b.classList.toggle('active',b.dataset.preset===activeSidePreset())}
+async function applySidePreset(name){const preset=state?.presets?.[name];if(!preset)return;
+  try{render(await window.wicked.reconfigure({resolution:preset.resolution,fps:preset.fps,quality:preset.quality}));inform('Quality: '+preset.label+' · '+preset.resolution+' '+preset.fps+' FPS')}
+  catch(e){inform('Preset failed: '+msg(e))}
 }
 function syncConfig(s){for(const [id,v] of [['sideMode',s.captureMode],['sideResolution',s.resolution],['sideFps',String(s.fps)],['sideQuality',s.quality],['sideAudio',s.audioMode],['sideAudioDevice',s.audioDeviceId||'default'],['exportMB',String(s.discordMB)]])if(document.activeElement!==$(id))$(id).value=v;
   $('sideAuto').checked=s.autoStart;$('sideToasts').checked=s.toastOverlay;$('sideLaunch').checked=s.launchAtLogin;
@@ -53,6 +68,9 @@ $('toggle').onclick=async()=>{await window.wicked.toggleCapture();inform(state?.
 for(const b of $('lengths').querySelectorAll('button'))b.onclick=async()=>{try{render(await window.wicked.settings({duration:Number(b.dataset.s)}));inform('Next clip saves the last '+fmt(+b.dataset.s)+'.')}catch(e){inform(msg(e))}};
 $('seeClips').onclick=()=>changeTab('clips');$('exportRecent').onclick=()=>{const c=clips.find(c=>c.kind!=='discord')||clips[0];changeTab('clips');if(c)exportNow(c.id)};
 $('openFolder').onclick=$('openClipsFolder').onclick=$('sideOpenFolder').onclick=()=>window.wicked.openFolder().catch(e=>inform(msg(e)));$('joinDiscordSide').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>inform('Could not open Discord: '+msg(e)));
+for(const b of $('sidePresets').querySelectorAll('button'))b.onclick=()=>applySidePreset(b.dataset.preset);
+$('sideBookmark').onclick=async()=>{try{await window.wicked.bookmark();inform('Bookmark dropped — it will be marked on your next saved clip.')}catch(e){inform('Bookmark failed: '+msg(e))}};
+window.wicked.on('health',renderHealth);
 $('exportSide').onclick=()=>exportNow(clipId);$('showSelected').onclick=()=>clipId&&window.wicked.showClip(clipId);$('trimEnable').onchange=paintTrim;$('trimStart').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('trimEnd').oninput=()=>{$('trimEnable').checked=true;paintTrim()};
 $('sideMode').onchange=()=>{configDirty=true;refreshSources().catch(e=>inform(msg(e)))};
 $('refreshSideSources').onclick=()=>refreshSources().catch(e=>inform(msg(e)));
@@ -64,7 +82,7 @@ $('sideAuto').onchange=e=>simpleSetting({autoStart:e.target.checked});$('sideToa
 $('exportMB').onchange=e=>simpleSetting({discordMB:Number(e.target.value)});
 $('sideChooseFolder').onclick=async()=>{try{const folder=await window.wicked.chooseFolder();if(folder)await simpleSetting({output:folder})}catch(e){inform(msg(e))}};
 function fromKeyEvent(e){if(['Control','Shift','Alt','Meta'].includes(e.key))return null;const map={' ':'Space','ArrowUp':'Up','ArrowDown':'Down','ArrowLeft':'Left','ArrowRight':'Right','Escape':'Esc','/':'Slash','\\':'Backslash','.':'Period',',':'Comma','-':'Minus','=':'Plus',';':'Semicolon',"'":'Quote'};let key=map[e.key]||e.key;if(/^F\d{1,2}$/.test(e.code))key=e.code;if(key.length===1)key=key.toUpperCase();const mods=[];if(e.ctrlKey)mods.push('Control');if(e.altKey)mods.push('Alt');if(e.shiftKey)mods.push('Shift');if(e.metaKey)mods.push('Super');return [...mods,key].join('+')}
-for(const [id,setting] of [['sideClipHotkey','clipHotkey'],['sideOverlayHotkey','overlayHotkey'],['sideDurationHotkey','durationHotkey'],['sideBufferHotkey','bufferHotkey']]){const input=$(id);input.onfocus=()=>{input.classList.add('listening');input.value='PRESS A KEY COMBINATION…'};input.onblur=()=>{input.classList.remove('listening');if(state)input.value=keyLabel(state.settings[setting])};input.onkeydown=async e=>{e.preventDefault();e.stopPropagation();if(e.key==='Escape'){input.blur();return}const key=fromKeyEvent(e);if(!key)return;try{render(await window.wicked.settings({[setting]:key}));input.blur();inform('Hotkey updated: '+keyLabel(key))}catch(err){inform('Hotkey change failed: '+msg(err))}}}
+for(const [id,setting] of [['sideClipHotkey','clipHotkey'],['sideOverlayHotkey','overlayHotkey'],['sideDurationHotkey','durationHotkey'],['sideBufferHotkey','bufferHotkey'],['sideBookmarkHotkey','bookmarkHotkey']]){const input=$(id);input.onfocus=()=>{input.classList.add('listening');input.value='PRESS A KEY COMBINATION…'};input.onblur=()=>{input.classList.remove('listening');if(state)input.value=keyLabel(state.settings[setting])};input.onkeydown=async e=>{e.preventDefault();e.stopPropagation();if(e.key==='Escape'){input.blur();return}const key=fromKeyEvent(e);if(!key)return;try{render(await window.wicked.settings({[setting]:key}));input.blur();inform('Hotkey updated: '+keyLabel(key))}catch(err){inform('Hotkey change failed: '+msg(err))}}}
 window.wicked.on('state',render);
 window.wicked.on('notice',x=>{inform(x.title+' — '+x.body);if(/clip saved|MP4 ready/i.test(x.title))refreshClips().catch(()=>{})});
 window.wicked.on('library',items=>{clips=items;renderClips()});

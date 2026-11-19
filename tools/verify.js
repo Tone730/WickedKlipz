@@ -62,6 +62,25 @@ const fastExport = /h264_amf/.test(mainSrc) && /preferredEncoder/.test(mainSrc) 
 console.log('GPU export path     :', fastExport ? 'OK (auto-detect + software fallback)' : 'FAIL');
 if (!fastExport) process.exitCode = 1;
 
+// Health / reliability / diagnostics guards.
+const captureSrc = fs.readFileSync(path.join(working, 'capture.js'), 'utf8');
+const utilsSrc = fs.readFileSync(path.join(working, 'lib/clip-utils.js'), 'utf8');
+const overlaySrc = fs.readFileSync(path.join(working, 'overlay.js'), 'utf8');
+const rendererSrc = fs.readFileSync(path.join(working, 'renderer.js'), 'utf8');
+const reliability = /restartCaptureWorker/.test(mainSrc) && /render-process-gone/.test(mainSrc) && /action==='restart'/.test(captureSrc);
+const health = /capture-health/.test(mainSrc) && /setInterval\(collectHealth/.test(captureSrc) && /on\('health'/.test(rendererSrc) && /on\('health'/.test(overlaySrc);
+const presets = /QUALITY_PRESETS/.test(utilsSrc) && /qualityPresets/.test(fs.readFileSync(path.join(working, 'index.html'), 'utf8')) && /sidePresets/.test(fs.readFileSync(path.join(working, 'overlay.html'), 'utf8'));
+const diagnostics = /ipcMain.handle\('diagnostics'/.test(mainSrc) && /ipcMain.handle\('test-export'/.test(mainSrc) && /runDiagTest/.test(rendererSrc);
+const bookmarks = /bookmarkHotkey/.test(utilsSrc) && /ipcMain.handle\('bookmark'/.test(mainSrc) && /addBookmark/.test(mainSrc);
+const social = /async function runGif/.test(mainSrc) && /async function runVertical/.test(mainSrc) && /function encodeToTarget/.test(mainSrc) && /exportGifBtn/.test(rendererSrc) && /exportVerticalBtn/.test(rendererSrc);
+const batchExport = /async function runBatch/.test(mainSrc) && /ipcMain.handle\('batch-export'/.test(mainSrc) && /batchExport:/.test(fs.readFileSync(path.join(working, 'preload.js'), 'utf8')) && /batchExportBtn/.test(rendererSrc);
+const accurate = /function exportInput/.test(mainSrc) && /accurateTrim/.test(rendererSrc) && /opts.accurate/.test(mainSrc);
+const clipBookmark = /ipcMain.handle\('bookmark-clip'/.test(mainSrc) && /bookmarkClipBtn/.test(rendererSrc);
+for (const [label, ok] of [['Capture watchdog', reliability], ['Health telemetry', health], ['Quality presets', presets], ['Diagnostics panel', diagnostics], ['Bookmarks', bookmarks], ['GIF / vertical export', social], ['Batch export', batchExport], ['Frame-accurate trim', accurate], ['Clip bookmarks', clipBookmark]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
 const indexHtml = fs.readFileSync(path.join(working, 'index.html'), 'utf8');
 const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');

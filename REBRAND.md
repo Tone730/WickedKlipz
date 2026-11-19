@@ -72,6 +72,35 @@ channels, hotkeys, replay segments, export pipeline and settings model.
 10. **Version string fix** — side panel footer now reads `v1.0` (was a leftover
     `v0.8` from the original build).
 
+### Enhancement features pass (third build)
+11. **Live capture health HUD** — dashboard and side panel show real-time FPS,
+    bitrate, encoder, and lag/dropped-chunk counts from the running MediaRecorder,
+    updated once a second. Shows "standby" when capture is idle.
+12. **One-click quality presets** — Low CPU (720p30), Balanced (1080p60) and Max
+    Quality (1440p60) buttons in Settings and the side panel apply all related
+    capture knobs through the same coordinated restart path as manual changes.
+13. **Capture watchdog** — if the capture worker renderer dies or FFmpeg exits
+    unexpectedly, Wicked Clips now automatically rebuilds the worker and resumes
+    recording (rate-limited to 3 restarts per 5 minutes to avoid crash loops),
+    instead of just showing an error and stopping.
+14. **Diagnostics panel** — new tab showing FFmpeg version, detected encoder,
+    audio backend, OS/runtime versions, live capture state, restart history,
+    paths and disk/memory info. Includes a "Copy Report" button and a one-click
+    export test that runs the exact GPU/FFmpeg pipeline on a tiny generated clip.
+15. **Manual bookmarks** — a global hotkey (default Ctrl+Shift+B) and a side-panel
+    button drop timestamp markers while the replay buffer runs. Pressing Save
+    converts them into clip-relative markers on the new clip; bookmarks can also
+    be added at the playhead of any existing clip. Markers show as ⚑ buttons next
+    to the existing ♪ audio-peak highlights.
+16. **Batch export** — multi-select clips in the library and export a queue of
+    Discord MP4s, GIFs or 9:16 videos in one pass, with progress and a result summary.
+17. **Social export formats** — GIF (up to 12 s, two-pass palette/generate with
+    automatic downscale if over 30 MB) and 9:16 vertical MP4 (crisp foreground
+    over a blurred fill) alongside the original Discord MP4 export.
+18. **Frame-accurate trim** — an opt-in checkbox decodes from the start for exact
+    in/out points instead of the fast keyframe-aligned input seek. Reuses the GPU
+    re-encode path, so both MP4 and vertical exports stay fast.
+
 ## Verification checklist (before promoting safepoints)
 
 - [x] `npm install` in the working copy (pinned Electron 45.2.3 / asar 4.3.2)
@@ -96,6 +125,15 @@ Performance/quality pass:
 - [x] Real-app CDP end-to-end export (**installed build**) produced a valid MP4 in ~0.9 s; state reports `Export AMF GPU`
 - [x] Dashboard + side-panel Discord buttons still point to `https://discord.gg/YwNQdu5pyh`
 - [x] Reinstalled rebuilt installer (exit 0); installed ASAR hash matches freshly built ASAR; shortcut target correct
+
+Enhancement features pass:
+- [x] `node --check` on all changed JS files; `npm run verify` guards all new features (watchdog, health, presets, diagnostics, bookmarks, GIF/vertical, batch, frame-accurate, clip bookmarks)
+- [x] CDP dev test: live health telemetry updates, presets apply and paint correctly, diagnostics export test passes (AMF), bookmarks work
+- [x] CDP dev test: GIF export, 9:16 vertical export, frame-accurate trimmed MP4, batch export of 2 clips, clip bookmark marker — all produced valid files, zero exceptions
+- [x] `npm run pack` + `npm run dist`; built ASAR confirmed to contain every new feature guard
+- [x] Packaged build (`win-unpacked`) CDP test: isPackaged FFmpeg loads, GPU export test passes, all new UI present, GIF + batch exports pass, Discord link opens
+- [x] **Installed build** CDP test: isPackaged FFmpeg loads, AMF export test passes, all new UI present, GIF + batch exports pass, zero exceptions
+- [x] Reinstalled rebuilt installer (exit 0); installed ASAR hash matches freshly built ASAR; desktop shortcut target still correct
 
 Only when **all** boxes are ticked: copy the verified `app/`, `bin/`, config and
 tools into both safepoints and record the new hashes here.
@@ -134,4 +172,20 @@ installer in `C:\Users\Wick\Downloads\AeroClips-Setup-0.8.3.exe`.
 
 All performance/quality checks passed. This build was reinstalled to
 `C:\Program Files\Wicked Clips` and verified via CDP end-to-end export before
+being mirrored to both safepoints.
+
+---
+
+## Enhancement features build — hashes and promotion (2026-11-19)
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `6773ef75a9a0b040c742fb6ed56161a9f7fe0752d6908f56fcd349c092f55346` |
+| `dist/win-unpacked/resources/app.asar` | `f60b9346fd67dffb9cac2d5934f66f14a5db071c815beaf2bc9b4bb7d4f472a2` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `646f46646ea91df82a9ef969476e0c350ae7f1f6a39cba9be0be92e49030741d` |
+| `app/assets/icon.ico` | `fc0901495c2daa48fac27f915f6700a9e542f04379817b0f5d0b1c3bd4bc412c` |
+
+All enhancement checks passed. This build was reinstalled to
+`C:\Program Files\Wicked Clips` (installed ASAR matches the built ASAR) and
+verified via CDP end-to-end in both the packaged and installed builds before
 being mirrored to both safepoints.

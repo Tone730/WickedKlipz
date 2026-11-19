@@ -1,7 +1,7 @@
 'use strict';
-const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen}=require('electron');
+const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard}=require('electron');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
-const {DURATIONS,DEFAULT_SETTINGS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim}=require('./lib/clip-utils');
+const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 app.setAppUserModelId('com.wickeddevelopment.clips');
@@ -42,11 +42,13 @@ function ffmpegPath(){if(app.isPackaged&&process.platform==='win32')return path.
 function verifyFFmpeg(){const bin=ffmpegPath();if(!bin||!fs.existsSync(bin))throw Error('Bundled FFmpeg could not be located. Rebuild the installer with BUILD_WINDOWS_INSTALLER.bat. The recorder never needs OBS or a separate FFmpeg installation.');return bin}
 let settings={...DEFAULT_SETTINGS},clips=[],win=null,captureWin=null,side=null,toast=null,tray=null,shouldQuit=false;
 let recording=false,engine=null,liveSource='',audioActive=false,processing=false,queue=Promise.resolve(),hotkeyStatuses={},savedLocks=new Set(),saveTasks=0;
+// Telemetry, in-session bookmarks and auto-restart bookkeeping for the health/reliability pass.
+let captureHealth={},bookmarks=[],restartLog=[],restartCount=0,lastCrashReason='';
 const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','WickedAudio.exe'):path.join(__dirname,'native','WickedAudio','publish','WickedAudio.exe');
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
-function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath()))}}
+function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath())),captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,presets:QUALITY_PRESETS}}
 function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`)}
 function notice(title,body='',onScreen=true){send('notice',{title,body});if(settings.notifications&&Notification.isSupported())try{new Notification({title,body,icon:icon(),silent:false}).show()}catch{}
   if(onScreen&&settings.toastOverlay)showToast(title,body)
@@ -61,10 +63,21 @@ function makeWindow(){
   win.on('minimize',e=>{e.preventDefault();discard()});
   win.webContents.on('did-finish-load',()=>{update();send('library',listClips())});
 }
+// Rate-limit automatic recovery so a genuinely broken build cannot spin in a
+// crash/restart loop that floods notifications and burns CPU during a session.
+function allowRestart(){const now=Date.now();restartLog=restartLog.filter(t=>now-t<300000);if(restartLog.length>=3)return false;restartLog.push(now);restartCount++;return true}
+function rejectPendingCaptures(reason){for(const [id,req] of captureRequests){clearTimeout(req.timer);try{req.reject(Error(reason))}catch{}}captureRequests.clear()}
+function restartCaptureWorker(reason,wasRecording){
+  if(!allowRestart()){notice('Capture is unstable',`${reason} Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.`);return}
+  lastCrashReason=reason;notice('Capture restarting',`${reason} Rebuilding the capture worker automatically…`,false);
+  rejectPendingCaptures('Capture worker was restarted.');try{recordStop()}catch{};captureWin=null;
+  setTimeout(()=>{try{makeCaptureWindow();if(wasRecording)setTimeout(()=>{try{sendCapture({action:'start'})}catch(e){notice('Capture restart failed',error(e))}},700);update()}catch(e){notice('Capture restart failed',error(e))}},600)
+}
 function makeCaptureWindow(){
   captureWin=new BrowserWindow({show:false,width:80,height:80,frame:false,skipTaskbar:true,paintWhenInitiallyHidden:true,backgroundColor:'#060607',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false,backgroundThrottling:false}});
   captureWin.loadFile('capture.html');
-  captureWin.webContents.on('render-process-gone',(_e,info)=>{recordStop().catch(()=>{});notice('Capture process exited','Wicked Clips capture worker stopped ('+info.reason+'). Please restart the app.')});
+  captureWin.webContents.on('render-process-gone',(_e,info)=>{if(shouldQuit)return;const wasRecording=recording;try{recordStop()}catch{};restartCaptureWorker('Capture worker exited ('+info.reason+').',wasRecording)});
+  captureWin.webContents.on('did-finish-load',()=>{captureHealth={};send('health',captureHealth)});
 }
 function sendCapture(data){if(!captureWin||captureWin.isDestroyed())throw Error('Background capture process is not available. Restart Wicked Clips.');captureWin.webContents.send('capture-command',data)}
 function openWindow(tab){if(!win||win.isDestroyed())makeWindow();win.show();win.focus();if(tab){if(win.webContents.isLoading())win.webContents.once('did-finish-load',()=>win?.webContents.send('show-tab',tab));else win.webContents.send('show-tab',tab)}}
@@ -83,10 +96,23 @@ function showToast(title,body){const r=screen.getPrimaryDisplay().workArea;const
   const html=`<html><body style="margin:0;background:transparent;font:14px Segoe UI,Arial;color:#fff"><div style="border:1px solid #9a3445;border-radius:17px;background:#171318ee;padding:15px 19px;box-shadow:0 10px 28px #0008"><b style="color:#ff536a;font-size:11px;letter-spacing:1.4px">● WICKED CLIPS</b><div style="font-weight:700;margin-top:6px">${esc(title)}</div><div style="color:#b9aeb4;font-size:11px;margin-top:6px">${esc(body)}</div></div></body></html>`;
   toast.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent(html));toast.showInactive();
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>{if(toast&&!toast.isDestroyed())toast.hide()},3400)}
-function keys(){globalShortcut.unregisterAll();const targets=[['clipHotkey','Save clip',()=>saveReplay().catch(e=>notice('Clip failed',error(e)))],['durationHotkey','Change duration',cycleDuration],['bufferHotkey','Start/stop',()=>requestCaptureToggle()],['overlayHotkey','Side panel',toggleSide]],seen=new Set(),statuses={};
+function keys(){globalShortcut.unregisterAll();const targets=[['clipHotkey','Save clip',()=>saveReplay().catch(e=>notice('Clip failed',error(e)))],['durationHotkey','Change duration',cycleDuration],['bufferHotkey','Start/stop',()=>requestCaptureToggle()],['overlayHotkey','Side panel',toggleSide],['bookmarkHotkey','Bookmark moment',addBookmark]],seen=new Set(),statuses={};
   for(const [prop,name,handler] of targets){const key=settings[prop];if(!validateHotkey(key)){statuses[name]='Invalid accelerator';continue}if(seen.has(key.toLowerCase())){statuses[name]='Already assigned';continue}seen.add(key.toLowerCase());try{statuses[name]=globalShortcut.register(key,handler)?'Active':'Reserved by Windows or another app'}catch(e){statuses[name]=error(e)}}hotkeyStatuses=statuses;update()}
 function requestCaptureToggle(){try{sendCapture({action:'toggle'})}catch(e){notice('Capture control failed',error(e))}}
 function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settings.duration=DURATIONS[(index+1)%DURATIONS.length];write(settingsFile(),settings);update();notice('Replay length changed',fmt(settings.duration),false)}
+// Bookmarks are stored as absolute timestamps while the rolling buffer runs. When a clip is
+// saved they are converted to seconds inside that clip, so a marker always lands on the moment
+// it was pressed regardless of which replay window is active.
+function addBookmark(){
+  if(!recording){notice('Replay is not running','Start the replay buffer before dropping a bookmark.');return}
+  const now=Date.now();bookmarks.push(now);bookmarks=bookmarks.filter(t=>now-t<6*60000);
+  notice('Bookmark added','It will be marked on the next saved clip.',false);update();
+}
+function addClipMarker(id,seconds){
+  const c=safeClip(id);const at=Math.max(0,Math.min(Number(c.duration)||0,Number(seconds)||0));
+  c.markers=[...(c.markers||[]),{seconds:+at.toFixed(1),label:'Bookmark'}].sort((a,b)=>a.seconds-b.seconds).slice(0,60);
+  write(catalogFile(),clips);send('library',listClips());notice('Moment bookmarked',`Marker added at ${fmt(at)}.`,false);return c.markers;
+}
 let rebuildTray=()=>{};
 function makeTray(){tray=new Tray(icon());tray.setToolTip('Wicked Clips — Standalone instant replays');rebuildTray=()=>tray.setContextMenu(Menu.buildFromTemplate([
   {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
@@ -117,7 +143,14 @@ async function recordStart(container='webm'){
   const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,bytesDropped:0,overloaded:false,container};engine=ctx;
   child.stderr.on('data',b=>{ctx.stderr=(ctx.stderr+b.toString()).slice(-3000)});
   child.on('error',e=>{ctx.alive=false;recording=false;audioActive=false;notice('Capture engine failed',error(e));if(engine===ctx)engine=null;update()});
-  child.on('close',code=>{ctx.alive=false;recording=false;audioActive=false;if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();if(engine===ctx)engine=null;if(!ctx.stopping&&code!==0)notice('Recording stopped unexpectedly',ctx.stderr.slice(-220)||`FFmpeg returned ${code}.`);update()});
+  child.on('close',code=>{ctx.alive=false;recording=false;audioActive=false;if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();if(engine===ctx)engine=null;
+    if(!ctx.stopping&&code!==0&&!shouldQuit){
+      const why=(ctx.stderr.trim().split(/\r?\n/).pop()||`FFmpeg returned ${code}.`).slice(0,160);
+      notice('Encoder restarting',why+' Rebuilding the replay buffer…',false);lastCrashReason=why;
+      if(allowRestart())setTimeout(()=>{try{sendCapture({action:'restart'});update()}catch(e){notice('Encoder restart failed',error(e))}},700);
+      else notice('Capture is unstable','Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.');
+    }
+    update()});
   child.stdin.on('error',e=>{if(!ctx.stopping)console.warn('Wicked capture stdin:',error(e))});
   if(useNative){
     const helper=spawn(audioPath(),['capture',settings.audioDeviceId||'default'],{stdio:['ignore','pipe','pipe'],windowsHide:true});ctx.audioChild=helper;let audioErrors='';
@@ -183,7 +216,11 @@ async function saveReplay(){
         if(fs.existsSync(trimmed)&&fs.statSync(trimmed).size>1500){fs.unlinkSync(out);fs.renameSync(trimmed,out)}
       }catch(e){console.warn('Wicked Clips: unable to trim exactly to replay length:',error(e))}finally{try{fs.unlinkSync(trimmed)}catch{}}}
       const seconds=Math.min(wanted,measured)||Math.min(wanted,Math.max(1,Math.round((Date.now()-ctx.started)/1000)));
-      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:seconds,kind:'original'});
+      // Convert any bookmarks pressed during this replay window into clip-relative markers.
+      const clipStart=Date.now()-seconds*1000,now=Date.now();
+      const markers=bookmarks.filter(t=>t>=clipStart&&t<=now+2000).map(t=>({seconds:+Math.max(0,Math.min(seconds,(t-clipStart)/1000)).toFixed(1),label:'Bookmark'}));
+      bookmarks=bookmarks.filter(t=>now-t<6*60000);
+      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:now,duration:seconds,kind:'original',markers});
       notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);return item;
     }catch(e){try{fs.unlinkSync(out)}catch{};notice('Replay save failed',error(e).slice(0,180));throw e}
     finally{try{fs.unlinkSync(manifest)}catch{}for(const p of paths)savedLocks.delete(p);saveTasks--;update()}};
@@ -223,32 +260,93 @@ function preferredEncoder(){
 // AMF's rate control overshoots the requested bitrate by ~20%; pre-scale it so a single pass
 // lands at the intended size (and keeps the quality budget). Other encoders track the target.
 function codecArgs(enc,kbps){const tuned=enc==='h264_amf'?Math.floor(kbps*0.82):kbps;const rate=['-b:v',`${tuned}k`,'-maxrate',`${Math.round(tuned*1.07)}k`,'-bufsize',`${tuned*2}k`];return enc==='libx264'?['-c:v','libx264','-preset','veryfast','-threads','2',...rate]:['-c:v',enc,...rate]}
-function runExport(clip,target,trim){const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,target),out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_discord.mp4'));
-  const task=async()=>{processing=true;update();let lastErr=null;
-    try{
-      const chosen=await preferredEncoder(),encoders=chosen==='libx264'?['libx264']:[chosen,'libx264'];
-      let kbps=Math.max(75,Math.floor(o.videoKbps));
-      for(let i=0;i<4;i++){
-        const seek=trimmed?['-ss',String(trimmed.start),'-t',String(trimmed.duration)]:[];
-        const base=['-y',...seek,'-i',clip.path,'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`,'-r',String(o.fps)];
-        const tail=['-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out];
-        let done=false;
-        for(const enc of encoders){lastErr=null;
-          try{await ffmpeg([...base,...codecArgs(enc,kbps),...tail],{progress:line=>{const match=[...line.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)].pop();if(match){const sec=+match[1]*3600+ +match[2]*60+ +match[3];send('progress',{value:Math.min(99,Math.floor(sec/Math.max(1,dur)*100)),label:'Compressing Discord MP4…'})}}});done=true;break}
-          catch(e){lastErr=e;console.warn('Wicked Clips: '+enc+' export failed, trying fallback:',error(e).slice(0,160))}
-        }
-        if(!done)throw lastErr||Error('No video encoder succeeded');
-        const size=fs.statSync(out).size;
-        if(size<=o.targetBytes){const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:await durationOf(out)||dur,kind:'discord'});send('progress',{value:100,label:'MP4 is ready'});notice('Discord MP4 ready',`${human(st.size)} • ${fmt(item.duration)}`);return item}
-        // Correct proportionally to the measured overshoot instead of a fixed step. This keeps
-        // more of the attachment budget (better quality) and adapts to any encoder's rate control.
-        kbps=Math.max(75,Math.floor(kbps*Math.min(0.95,Math.max(0.5,(o.targetBytes*0.92)/size))));
-        send('progress',{value:0,label:'Reducing bitrate to meet attachment limit…'});
-      }
-      throw Error(`Export exceeds ${target} MB even after compression; select a larger limit or shorten the clip.`)
-    }catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Discord export failed: '+error(lastErr||e))}finally{processing=false;update()}
-  };
-  if(processing)throw Error('Another export is already running.');return task()
+// Shared encode loop: pick one working encoder, honour the attachment-size target,
+// and fall back to software automatically. Used by every video export format.
+async function encodeToTarget({clip,dur,o,out,kind,label,build}){
+  const chosen=await preferredEncoder(),encoders=chosen==='libx264'?['libx264']:[chosen,'libx264'];
+  let kbps=Math.max(75,Math.floor(o.videoKbps)),lastErr=null;
+  for(let i=0;i<4;i++){
+    let done=false;
+    for(const enc of encoders){lastErr=null;
+      try{await ffmpeg(build(enc,kbps),{progress:line=>{const match=[...line.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)].pop();if(match){const sec=+match[1]*3600+ +match[2]*60+ +match[3];send('progress',{value:Math.min(99,Math.floor(sec/Math.max(1,dur)*100)),label})}}});done=true;break}
+      catch(e){lastErr=e;console.warn('Wicked Clips: '+enc+' export failed, trying fallback:',error(e).slice(0,160))}
+    }
+    if(!done)throw lastErr||Error('No video encoder succeeded');
+    const size=fs.statSync(out).size;
+    if(size<=o.targetBytes){
+      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:await durationOf(out)||dur,kind});
+      send('progress',{value:100,label:kind==='vertical'?'Vertical video is ready':'MP4 is ready'});
+      notice(kind==='vertical'?'Vertical video ready':'Discord MP4 ready',`${human(st.size)} • ${fmt(item.duration)}`);return item;
+    }
+    // Correct proportionally to the measured overshoot instead of a fixed step. This keeps
+    // more of the attachment budget (better quality) and adapts to any encoder's rate control.
+    kbps=Math.max(75,Math.floor(kbps*Math.min(0.95,Math.max(0.5,(o.targetBytes*0.92)/size))));
+    send('progress',{value:0,label:'Reducing bitrate to meet attachment limit…'});
+  }
+  throw Error(`Export exceeds ${Math.round(o.targetBytes/1048576)} MB even after compression; select a larger limit or shorten the clip.`)
+}
+// Input seeking is fast; output seeking decodes from the start for exact in/out points.
+function exportInput(clip,trim,accurate){
+  if(!trim)return ['-i',clip.path];
+  return accurate?['-i',clip.path,'-ss',String(trim.start),'-t',String(trim.duration)]:['-ss',String(trim.start),'-t',String(trim.duration),'-i',clip.path];
+}
+async function runDiscordMp4(clip,mb,trim,accurate){
+  const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,mb);
+  const out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_discord.mp4'));
+  try{return await encodeToTarget({clip,dur,o,out,kind:'discord',label:'Compressing Discord MP4…',build:(enc,kbps)=>[
+    '-y',...exportInput(clip,trimmed,accurate),'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`,'-r',String(o.fps),
+    ...codecArgs(enc,kbps),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out
+  ]})}
+  catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Discord export failed: '+error(e))}
+}
+async function runVertical(clip,mb,trim,accurate){
+  const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,mb);
+  const out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_vertical.mp4'));
+  // Crisp foreground over a blurred fill — avoids black bars and keeps the full frame's context.
+  const filter='[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[bg];[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];[bg]gblur=sigma=18[blur];[blur][fg]overlay=(W-w)/2:(H-h)/2[v]';
+  try{return await encodeToTarget({clip,dur,o,out,kind:'vertical',label:'Rendering 9:16 vertical video…',build:(enc,kbps)=>[
+    '-y',...exportInput(clip,trimmed,accurate),'-filter_complex',filter,'-map','[v]','-map','0:a?','-r',String(o.fps),
+    ...codecArgs(enc,kbps),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out
+  ]})}
+  catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Vertical export failed: '+error(e))}
+}
+async function runGif(clip,trim){
+  const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),full=trimmed?trimmed.duration:(clip.duration||60),dur=Math.min(12,full);
+  const out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_clip.gif'));
+  if(full>12)notice('GIF shortened','GIFs are capped at 12 seconds to keep them usable.',false);
+  const input=trimmed?['-ss',String(trimmed.start),'-t',String(dur),'-i',clip.path]:['-t',String(dur),'-i',clip.path];
+  try{
+    for(const [fps,width] of [[15,480],[10,360]]){
+      const filter=`[0:v]fps=${fps},scale=w=${width}:h=-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a[v]`;
+      await ffmpeg(['-y',...input,'-filter_complex',filter,'-map','[v]','-loop','0',out],{progress:line=>{const match=[...line.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)].pop();if(match){const sec=+match[1]*3600+ +match[2]*60+ +match[3];send('progress',{value:Math.min(99,Math.floor(sec/Math.max(1,dur)*100)),label:'Building animated GIF…'})}}});
+      const size=fs.statSync(out).size;
+      if(size<=30*1048576){const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:dur,kind:'gif'});send('progress',{value:100,label:'GIF is ready'});notice('Animated GIF ready',`${human(st.size)} • ${fmt(dur)}`);return item}
+      send('progress',{value:0,label:'GIF too large — rebuilding smaller…'});
+    }
+    throw Error('GIF exceeds 30 MB even at reduced settings; trim the clip shorter.')
+  }catch(e){try{fs.unlinkSync(out)}catch{};throw Error('GIF export failed: '+error(e))}
+}
+function runExport(clip,target,trim,opts={}){
+  if(processing)throw Error('Another export is already running.');
+  const task=async()=>{processing=true;update();
+    try{const format=opts.format||'mp4';
+      if(format==='gif')return await runGif(clip,trim);
+      if(format==='vertical')return await runVertical(clip,target,trim,opts.accurate);
+      return await runDiscordMp4(clip,target,trim,opts.accurate);
+    }finally{processing=false;update()}};
+  return task()
+}
+async function runBatch(ids,mb,format,accurate){
+  if(processing)throw Error('Another export is already running.');
+  const results=[],failed=[],total=ids.length;
+  for(let i=0;i<total;i++){
+    send('progress',{value:Math.round(i/total*100),label:`Batch export ${i+1}/${total}…`});
+    try{results.push(await runExport(safeClip(ids[i]),mb,null,{format,accurate}))}
+    catch(e){failed.push(`${ids[i]}: ${error(e)}`)}
+  }
+  send('progress',{value:100,label:'Batch complete'});
+  notice('Batch export complete',`${results.length} exported${failed.length?', '+failed.length+' failed':''}.`);
+  return {results,failed};
 }
 const captureRequests=new Map();let captureSequence=0;
 function reconfigureCapture(patch){
@@ -263,7 +361,7 @@ ipcMain.on('capture-reconfigure-done',(event,response)=>{
   if(!captureWin||event.sender!==captureWin.webContents)return;
   const req=captureRequests.get(String(response?.id));if(!req)return;
   clearTimeout(req.timer);captureRequests.delete(String(response.id));
-  if(response.ok)req.resolve(state());else req.reject(Error(response.error||'Capture settings could not be applied'));
+  if(response.ok){update();req.resolve(state())}else req.reject(Error(response.error||'Capture settings could not be applied'));
 });
 let updater=null;
 function startUpdates(){
@@ -289,7 +387,7 @@ app.whenReady().then(()=>{
     const trusted=!!captureWin&&!captureWin.isDestroyed()&&contents.id===captureWin.webContents.id;
     callback(trusted&&['display-capture','media'].includes(permission));
   });
-  makeTray();keys();setInterval(prune,3000).unref();app.on('activate',()=>openWindow());startUpdates();
+  makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>send('health',captureHealth),1000).unref();app.on('activate',()=>openWindow());startUpdates();
 }).catch(e=>{dialog.showErrorBox('Wicked Clips',error(e));app.quit()});
 app.on('before-quit',()=>{shouldQuit=true;if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{}}});app.on('will-quit',()=>globalShortcut.unregisterAll());app.on('window-all-closed',()=>{});
 function outputDevices(){return new Promise(resolve=>{
@@ -298,6 +396,34 @@ function outputDevices(){return new Promise(resolve=>{
   proc.stdout.on('data',b=>{data=(data+b.toString()).slice(0,100000)});proc.stderr.on('data',b=>{err=(err+b.toString()).slice(-500)});
   proc.on('error',e=>{clearTimeout(timeout);resolve({available:false,devices:[],note:error(e)})});proc.on('close',code=>{clearTimeout(timeout);try{const parsed=JSON.parse(data);if(code!==0||!Array.isArray(parsed.devices))throw Error(err||'Invalid audio device response');resolve({available:true,devices:[{id:'default',name:'Follow Windows default playback output',default:true},...parsed.devices],note:'WASAPI loopback captures playback from the selected output device.'})}catch(e){resolve({available:false,devices:[],note:error(e)})}})
 })}
+// Read-only snapshot for the Diagnostics panel. Everything here is collected
+// from data Wicked Clips already owns — no extra background work is added.
+function ffmpegVersion(){try{const out=require('node:child_process').execFileSync(ffmpegPath(),['-version'],{encoding:'utf8',windowsHide:true,timeout:4000});return String(out).split(/\r?\n/)[0]}catch(e){return 'unavailable: '+error(e)}}
+function diagnostics(){const m=metrics();return {
+  app:'Wicked Clips 1.0.0',electron:process.versions.electron,chrome:process.versions.chrome,node:process.versions.node,
+  os:`${os.type()} ${os.release()} (${os.arch()})`,ffmpeg:ffmpegVersion(),encoder:exportEncoder,
+  audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,
+  userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,
+  packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length
+}}
+async function testExport(){
+  if(processing)throw Error('Wait for the current export to finish before running a test.');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'wc-diag-'));const src=path.join(dir,'src.mp4'),out=path.join(dir,'out.mp4');
+  try{
+    const t0=Date.now();
+    await ffmpeg(['-y','-loglevel','error','-f','lavfi','-i','testsrc2=size=1280x720:rate=60:duration=2','-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=2','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-b:a','96k','-shortest',src]);
+    const enc=await preferredEncoder(),o=estimateOutput(2,8);
+    await ffmpeg(['-y','-i',src,'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`,'-r',String(o.fps),...codecArgs(enc,Math.max(75,Math.floor(o.videoKbps))),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out]);
+    const size=fs.statSync(out).size;
+    return {ok:true,encoder:enc,ms:Date.now()-t0,bytes:size,targetBytes:o.targetBytes,withinLimit:size<=o.targetBytes};
+  }finally{try{fs.rmSync(dir,{recursive:true,force:true})}catch{}}
+}
+ipcMain.on('capture-health',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)captureHealth=details||{}});
+ipcMain.handle('diagnostics',()=>diagnostics());
+ipcMain.handle('test-export',()=>testExport());
+ipcMain.handle('copy-text',(_e,text)=>{clipboard.writeText(String(text||''));return true});
+ipcMain.handle('bookmark',()=>{addBookmark();return bookmarks.length});
+ipcMain.handle('bookmark-clip',(_e,id,seconds)=>addClipMarker(id,seconds));
 ipcMain.handle('state',()=>state());ipcMain.handle('sources',()=>sources());
 ipcMain.handle('audio-devices',()=>outputDevices());
 ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mode))return 'browser';if(id!=='default'&&!nativeAudioAvailable())throw Error('Selected audio output requires the bundled Windows WickedAudio helper.');return nativeAudioAvailable()?'native':'browser'});
@@ -306,7 +432,10 @@ ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroy
 ipcMain.handle('capture-reconfigure',(_ev,patch)=>reconfigureCapture(patch||{}));
 ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
 ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
-ipcMain.handle('clips',()=>listClips());ipcMain.handle('clip-url',(_e,id)=>pathToFileURL(safeClip(id).path).href);ipcMain.handle('open-clip',(_e,id)=>shell.showItemInFolder(safeClip(id).path));ipcMain.handle('export',(_e,id,mb,trim)=>runExport(safeClip(id),Math.max(8,Math.min(500,+mb||settings.discordMB)),trim));
+ipcMain.handle('clips',()=>listClips());ipcMain.handle('clip-url',(_e,id)=>pathToFileURL(safeClip(id).path).href);ipcMain.handle('open-clip',(_e,id)=>shell.showItemInFolder(safeClip(id).path));
+// opts: {format:'mp4'|'gif'|'vertical', accurate:boolean}. GIF ignores the size target.
+ipcMain.handle('export',(_e,id,mb,trim,opts)=>runExport(safeClip(id),Math.max(8,Math.min(500,+mb||settings.discordMB)),trim,opts||{}));
+ipcMain.handle('batch-export',(_e,ids,mb,format,accurate)=>{const list=Array.isArray(ids)?ids.filter(x=>typeof x==='string'):[];if(!list.length)throw Error('Select at least one clip.');if(list.length>50)throw Error('Select 50 clips or fewer per batch.');return runBatch(list,Math.max(8,Math.min(500,+mb||settings.discordMB)),format||'mp4',!!accurate)});
 ipcMain.handle('highlights',(_e,id)=>findAudioHighlights(id));
 // Rename a saved clip on disk and in the catalog. Illegal path characters are
 // stripped and collisions get a _2 suffix, so a rename can never overwrite

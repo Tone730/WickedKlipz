@@ -68,6 +68,8 @@ channels, hotkeys, replay segments, export pipeline and settings model.
 - [x] `npm run dist` — installer builds as `WickedClips-Setup-1.0.0.exe` with W icon and correct version info
 - [x] Run the built app from `win-unpacked/resources/app.asar` — full save + rename cycle passes, no exceptions
 - [x] **Install the built installer and repeat the smoke test** — silent install (exit 0) + full smoke test of installed app passed, zero exceptions
+- [x] **Discord button** repointed from the original Aero invite to `https://discord.gg/YwNQdu5pyh` in both dashboard and side panel; verified in the installed app
+- [x] **Installed to a permanent location** `C:\Program Files\Wicked Clips` with a working `Wicked Clips.lnk` on the Public Desktop pointing to the real exe (no temp path)
 
 Only when **all** boxes are ticked: copy the verified `app/`, `bin/`, config and
 tools into both safepoints and record the new hashes here.
@@ -76,9 +78,9 @@ tools into both safepoints and record the new hashes here.
 
 | Artifact | SHA-256 |
 |---|---|
-| `dist/WickedClips-Setup-1.0.0.exe` | `f907bab427eb1c7fad5532963c70de776ba32dd9a45c24552b4296e8d39c947f` |
-| `dist/win-unpacked/resources/app.asar` | `3c0956ed3314b467b5b716b0e979d5aa089e1e93cb88dc8f5adce3596318766a` |
-| `dist-packed/app.asar` (hot-swap ASAR) | `ea9554615b7121fa0c033a51bb083bbe1f31c534041635c817f9019a6aabf829` |
+| `dist/WickedClips-Setup-1.0.0.exe` | `fa557ffbb3594e557633e6dfa51c52c1b21fe7c6a1ab483496e8dd511e00bb91` |
+| `dist/win-unpacked/resources/app.asar` | `af9b239304a9eae9d7a5a8d90022bca998b83f89eb5b203e188df755ecbbbc5e` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `7c8f159248f28170710ec6eeccff6b00f377398399cd71ade4c666a5cd916bc5` |
 | `app/assets/icon.ico` | `fc0901495c2daa48fac27f915f6700a9e542f04379817b0f5d0b1c3bd4bc412c` |
 
 ## Promotion record

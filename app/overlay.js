@@ -52,7 +52,7 @@ $('close').onclick=()=>window.wicked.hideSide();$('save').onclick=async()=>{try{
 $('toggle').onclick=async()=>{await window.wicked.toggleCapture();inform(state?.recording?'Stopping replay…':'Starting replay without opening the main window…')};
 for(const b of $('lengths').querySelectorAll('button'))b.onclick=async()=>{try{render(await window.wicked.settings({duration:Number(b.dataset.s)}));inform('Next clip saves the last '+fmt(+b.dataset.s)+'.')}catch(e){inform(msg(e))}};
 $('seeClips').onclick=()=>changeTab('clips');$('exportRecent').onclick=()=>{const c=clips.find(c=>c.kind!=='discord')||clips[0];changeTab('clips');if(c)exportNow(c.id)};
-$('openFolder').onclick=$('openClipsFolder').onclick=$('sideOpenFolder').onclick=()=>window.wicked.openFolder().catch(e=>inform(msg(e)));$('joinDiscordSide').onclick=()=>window.wicked.openUrl('https://discord.gg/7AexY4zrYm').catch(e=>inform('Could not open Discord: '+msg(e)));
+$('openFolder').onclick=$('openClipsFolder').onclick=$('sideOpenFolder').onclick=()=>window.wicked.openFolder().catch(e=>inform(msg(e)));$('joinDiscordSide').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>inform('Could not open Discord: '+msg(e)));
 $('exportSide').onclick=()=>exportNow(clipId);$('showSelected').onclick=()=>clipId&&window.wicked.showClip(clipId);$('trimEnable').onchange=paintTrim;$('trimStart').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('trimEnd').oninput=()=>{$('trimEnable').checked=true;paintTrim()};
 $('sideMode').onchange=()=>{configDirty=true;refreshSources().catch(e=>inform(msg(e)))};
 $('refreshSideSources').onclick=()=>refreshSources().catch(e=>inform(msg(e)));

@@ -235,4 +235,9 @@ being mirrored to both safepoints.
 
 All clean-capture checks passed. This build was reinstalled to
 `C:\Program Files\Wicked Clips` and verified end-to-end in both the packaged and
-installed builds before being mirrored to both safepoints.
+installed builds, then mirrored to both safepoints at git HEAD `9365853`:
+
+- `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A
+- `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B
+
+Both safepoints carry an updated `SAFEPOINT.md` marker with the hashes above.

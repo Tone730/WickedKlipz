@@ -50,7 +50,15 @@ let backend='default-loopback';
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
 function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath())),captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,presets:QUALITY_PRESETS}}
 function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`)}
-function notice(title,body='',onScreen=true){send('notice',{title,body});if(settings.notifications&&Notification.isSupported())try{new Notification({title,body,icon:icon(),silent:false}).show()}catch{}
+function notice(title,body='',onScreen=true){
+  // While recording, every visible surface is part of the captured desktop. Windows OS
+  // toasts, our own toast window, AND the dashboard's in-app DOM toast all get baked into
+  // saved clips. Keep the event flowing (so the library/clip counters still update) but
+  // flag it quiet so no renderer paints it. setContentProtection() cannot help here.
+  const quiet=!!recording;
+  send('notice',{title,body,quiet});
+  if(quiet)return;
+  if(settings.notifications&&Notification.isSupported())try{new Notification({title,body,icon:icon(),silent:false}).show()}catch{}
   if(onScreen&&settings.toastOverlay)showToast(title,body)
 }
 function makeWindow(){

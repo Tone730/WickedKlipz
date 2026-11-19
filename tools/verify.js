@@ -76,7 +76,11 @@ const social = /async function runGif/.test(mainSrc) && /async function runVerti
 const batchExport = /async function runBatch/.test(mainSrc) && /ipcMain.handle\('batch-export'/.test(mainSrc) && /batchExport:/.test(fs.readFileSync(path.join(working, 'preload.js'), 'utf8')) && /batchExportBtn/.test(rendererSrc);
 const accurate = /function exportInput/.test(mainSrc) && /accurateTrim/.test(rendererSrc) && /opts.accurate/.test(mainSrc);
 const clipBookmark = /ipcMain.handle\('bookmark-clip'/.test(mainSrc) && /bookmarkClipBtn/.test(rendererSrc);
-for (const [label, ok] of [['Capture watchdog', reliability], ['Health telemetry', health], ['Quality presets', presets], ['Diagnostics panel', diagnostics], ['Bookmarks', bookmarks], ['GIF / vertical export', social], ['Batch export', batchExport], ['Frame-accurate trim', accurate], ['Clip bookmarks', clipBookmark]]) {
+// Every visible surface is captured during desktop recording: shell toasts, our toast window,
+// and the dashboard's DOM toast. Notice events marked quiet must still flow to the library, but
+// no renderer may paint them, otherwise they get baked into saved clips as random overlays.
+const cleanCapture = /function notice\(/.test(mainSrc) && /quiet=!!recording/.test(mainSrc) && /send\('notice',\{title,body,quiet\}\)/.test(mainSrc) && /if\(quiet\)return;/.test(mainSrc) && /if\(!x\.quiet\)showToast/.test(rendererSrc) && /if\(!x\.quiet\)inform/.test(overlaySrc);
+for (const [label, ok] of [['Capture watchdog', reliability], ['Health telemetry', health], ['Quality presets', presets], ['Diagnostics panel', diagnostics], ['Bookmarks', bookmarks], ['GIF / vertical export', social], ['Batch export', batchExport], ['Frame-accurate trim', accurate], ['Clip bookmarks', clipBookmark], ['Clean capture UI', cleanCapture]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
 }

@@ -18,7 +18,7 @@ function notesText(notes){
 function friendlyUpdateError(error){
   const text=String((error&&error.message)||error||'Update check failed.');
   if(/cannot find channel/i.test(text)||/\b404\b/.test(text))return {state:'empty',error:'No release has been published to the update feed yet.'};
-  if(/\b(ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET)\b/i.test(text))return {state:'error',error:'Could not reach the update server. Check your connection and try again.'};
+  if(/\b(ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ERR_NETWORK_CHANGED|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_RESET)\b/i.test(text))return {state:'error',error:'Could not reach the update server. Check your connection and try again.'};
   return {state:'error',error:text};
 }
 
@@ -33,6 +33,9 @@ function createUpdater({onStatus,onReady,onError}={}){
     }else status.state='unconfigured';
   }
   if(autoUpdater){
+    // Keep updater internals from writing raw stack traces to stderr. All update state,
+    // including friendly errors, is still pushed to the dashboard through onStatus.
+    autoUpdater.logger=null;
     autoUpdater.autoDownload=true;
     autoUpdater.autoInstallOnAppQuit=true;
     autoUpdater.allowPrerelease=false;

@@ -189,3 +189,50 @@ All enhancement checks passed. This build was reinstalled to
 `C:\Program Files\Wicked Clips` (installed ASAR matches the built ASAR) and
 verified via CDP end-to-end in both the packaged and installed builds before
 being mirrored to both safepoints.
+
+---
+
+## Clean-capture fix build — hashes and promotion (2026-11-19)
+
+### What changed
+
+- **Fixed the "random stuff" baked into saved full-desktop clips.** The artifact
+  was the *dashboard's own in-app toast*, not codec corruption: `notice()`
+  broadcast every notice to the renderer, and `renderer.js` painted it as a DOM
+  toast inside the dashboard window, which `desktopCapturer` records. Notices
+  emitted while recording are now flagged `quiet`; the dashboard and side panel
+  still receive them (so library/clip counters keep working) but paint nothing.
+  OS notifications and the separate toast window remain suppressed while
+  recording as well.
+- `tools/verify.js` now guards the whole `quiet` chain in main, renderer and
+  overlay, so this regression cannot return.
+- Updater noise: raw electron-updater stack traces are no longer written to
+  stderr, and additional `net::ERR_*` connection errors are treated as
+  harmless. Friendly update status still reaches the dashboard.
+- Matroska H.264 capture, GPU export acceleration, all Batch A/B features,
+  branding, Discord link and storage keys are unchanged.
+
+### Verification
+
+- `node --check` on all changed JS files; `npm run verify` — all guards OK,
+  including `Clean capture UI : OK`.
+- Reproduced the user's real settings exactly: `1080p`, `60 fps`, `balanced`,
+  `system` audio, `Entire screen` source, notifications and toasts enabled.
+- Packaged build (`dist/win-unpacked`) CDP test passed twice: active rolling
+  buffer, non-zero saved `.mkv`, decode OK, **0 error lines**, and no
+  "Instant replay is live" text in frame 0 or frame 1 of the saved clip.
+- Reinstalled the new installer (exit 0); installed ASAR matches the built ASAR.
+- Installed build (`C:\Program Files\Wicked Clips`) CDP test passed with the
+  same real settings: active buffer, non-zero saved `.mkv`, decode OK,
+  **0 error lines**, clean frame 0 and frame 1.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `3b335d52e4fc92adde736d5fe95868ee737f76822152df9f3970b240de060c2b` |
+| `dist/win-unpacked/resources/app.asar` | `8218ac508cfed0e939b4a117d0d77bcaa615036e0481d96fd28d793fa5de4756` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `46cbe4b80e1f71372143a57081b5888f7e9184e9d1534629f279a190e201114c` |
+| `app/assets/icon.ico` | `fc0901495c2daa48fac27f915f6700a9e542f04379817b0f5d0b1c3bd4bc412c` |
+
+All clean-capture checks passed. This build was reinstalled to
+`C:\Program Files\Wicked Clips` and verified end-to-end in both the packaged and
+installed builds before being mirrored to both safepoints.

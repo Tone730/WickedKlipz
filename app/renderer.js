@@ -176,7 +176,7 @@ $('bookmarkClipBtn').onclick=async()=>{if(!selectedId)return;try{const t=Number(
 $('highlightsBtn').onclick=async()=>{if(!selectedId)return;try{showToast('Analyzing audio','Scanning your saved clip for possible loud moments.');const marks=await window.wicked.highlights(selectedId);showToast('Highlight scan complete',`${marks.length} possible moments marked.`);await refreshLibrary()}catch(e){showToast('Highlight scan failed',msg(e))}};
 $('deleteSelected').onclick=async()=>{if(selectedId&&await window.wicked.deleteClip(selectedId)){favorites.delete(selectedId);try{localStorage.setItem('wicked-clip-favorites',JSON.stringify([...favorites]))}catch{};selectedId=null;previewRequest++;$('demoScene').style.display='block';await refreshLibrary()}};
 for(const [id,action]of [['minimize','minimize'],['maximize','maximize'],['hide','hide']])$(id).onclick=()=>window.wicked.window(action);
-window.wicked.on('state',updateState);window.wicked.on('notice',x=>showToast(x.title,x.body));window.wicked.on('library',x=>{clips=x;renderLibrary()});window.wicked.on('show-tab',switchTab);
+window.wicked.on('state',updateState);window.wicked.on('notice',x=>{if(!x.quiet)showToast(x.title,x.body)});window.wicked.on('library',x=>{clips=x;renderLibrary()});window.wicked.on('show-tab',switchTab);
 window.wicked.on('progress',x=>{$('exportProgress').classList.remove('hidden');$('progressLabel').textContent=x.label;$('progressBar').style.width=(x.value||0)+'%'});
 (async()=>{try{updateState(await window.wicked.state());$('discordSize').value=String(state.settings.discordMB);await refreshSources();await refreshAudioDevices();await refreshLibrary();}catch(e){showToast('Wicked Clips startup problem',msg(e))}})();
 

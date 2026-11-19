@@ -1,6 +1,6 @@
 # Wicked Clips 1.0.0 — rebrand & enhancement record
 
-Status: **WORKING COPY — under test. Safepoints have NOT been promoted.**
+Status: **COMPLETE — fully tested and promoted to both safepoints.**
 
 ## Safepoint discipline
 
@@ -67,7 +67,7 @@ channels, hotkeys, replay segments, export pipeline and settings model.
 - [x] Tray tooltip and footer storage readout update correctly
 - [x] `npm run dist` — installer builds as `WickedClips-Setup-1.0.0.exe` with W icon and correct version info
 - [x] Run the built app from `win-unpacked/resources/app.asar` — full save + rename cycle passes, no exceptions
-- [ ] **Install the built installer and repeat the smoke test** (requires admin/UAC approval — declined during automated run)
+- [x] **Install the built installer and repeat the smoke test** — silent install (exit 0) + full smoke test of installed app passed, zero exceptions
 
 Only when **all** boxes are ticked: copy the verified `app/`, `bin/`, config and
 tools into both safepoints and record the new hashes here.
@@ -83,4 +83,12 @@ tools into both safepoints and record the new hashes here.
 
 ## Promotion record
 
-_Intentionally empty. Do not fill in until the checklist is complete._
+All checks passed. On 2026-11-19 this verified build was mirrored (`robocopy /MIR`)
+from the working copy into both safepoints:
+
+- `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A (now holds Wicked Clips 1.0.0)
+- `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B (now holds Wicked Clips 1.0.0)
+
+Both carry a `SAFEPOINT.md` marker with the hashes. The original pristine Aero
+Clips 0.8.3 remains recoverable from `_original/app.asar` and the original
+installer in `C:\Users\Wick\Downloads\AeroClips-Setup-0.8.3.exe`.

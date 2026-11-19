@@ -1,0 +1,72 @@
+'use strict';
+// A small independent renderer dedicated to MediaRecorder. The dashboard can be destroyed
+// when minimized without interrupting the rolling buffer or holding video previews in memory.
+let state=null,stream=null,recorder=null,micStream=null,chunkQueue=Promise.resolve(),stopping=false,pendingBytes=0;
+let starting=false,captureMode='browser',activeAudio=false,container='webm';
+const error=e=>e instanceof Error?e.message:String(e);
+const bitrate=s=>Math.floor(({efficient:8000000,balanced:14000000,high:22000000}[s.quality]||14000000)*({'720p':.65,'1080p':1,'1440p':1.55,native:1}[s.resolution]||1)*(s.fps===30?.7:1));
+async function acquire(s,useNativeAudio){
+  const sources=await window.aero.sources();
+  const src=sources.find(x=>x.id===s.captureSourceId)||sources.find(x=>x.name===s.captureSourceName)||sources.find(x=>x.kind===s.captureMode)||sources.find(x=>x.kind==='desktop');
+  if(!src)throw Error('No screen or game capture source was detected.');
+  const constraints={mandatory:{chromeMediaSource:'desktop',chromeMediaSourceId:src.id,maxFrameRate:s.fps}};
+  const d={'720p':[1280,720],'1080p':[1920,1080],'1440p':[2560,1440]}[s.resolution];
+  if(d){constraints.mandatory.maxWidth=d[0];constraints.mandatory.maxHeight=d[1]}
+  if(src.id!==s.captureSourceId)await window.aero.settings({captureSourceId:src.id,captureSourceName:src.name,captureMode:src.kind});
+  const needsLoopback=!useNativeAudio&&['both','system'].includes(s.audioMode);
+  if(needsLoopback){try{return await navigator.mediaDevices.getUserMedia({video:constraints,audio:{mandatory:{chromeMediaSource:'desktop',chromeMediaSourceId:src.id}}})}
+    catch(e){console.warn('Selected system audio loopback failed:',e);window.aero.captureWarning('Default device loopback failed. Video capture will continue without game sound: '+error(e))}}
+  return navigator.mediaDevices.getUserMedia({video:constraints,audio:false});
+}
+async function start(){if(recorder||stream||stopping||starting)return;starting=true;let input=null,created=false;
+ try{state=await window.aero.state();const s=state.settings;
+    captureMode=await window.aero.audioBackend(s.audioMode,s.audioDeviceId);
+    input=await acquire(s,captureMode==='native');
+    const videoTrack=input.getVideoTracks()[0];
+    // Games are fast-motion content; this tells the encoder to favour speed over per-frame detail.
+    if(videoTrack)try{videoTrack.contentHint='motion'}catch{}
+    let audioTracks=[];
+    if(captureMode==='native'){
+      if(s.audioMode==='both'||s.audioMode==='mic'){
+        micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+        audioTracks=micStream.getAudioTracks();
+      }
+    }else{
+      audioTracks=(s.audioMode==='none'||s.audioMode==='mic')?[]:input.getAudioTracks();
+      if(s.audioMode==='mic'||s.audioMode==='both'){
+        micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+        if(s.audioMode==='both'&&audioTracks.length){const ctx=new AudioContext({latencyHint:'playback'});const dest=ctx.createMediaStreamDestination();ctx.createMediaStreamSource(input).connect(dest);ctx.createMediaStreamSource(micStream).connect(dest);audioTracks=dest.stream.getAudioTracks();streamAudioContext=ctx}
+        else audioTracks=micStream.getAudioTracks();
+      }
+    }
+    const streamMedia=new MediaStream([...input.getVideoTracks(),...audioTracks]);
+    // Prefer hardware H.264 in Matroska: Chromium encodes AVC on the GPU (NVENC / Media Foundation),
+    // which costs a fraction of the CPU the VP8 software encoder needs. Falls back to VP8 if unavailable.
+    const codecList=['video/x-matroska;codecs=avc1.64002A','video/x-matroska;codecs=avc1','video/mp4;codecs=avc1','video/webm;codecs=vp8,opus','video/webm;codecs=vp9,opus','video/webm'];
+    const codec=codecList.find(x=>MediaRecorder.isTypeSupported(x));
+    if(!codec)throw Error('Aero Clips could not find a supported MediaRecorder video encoder.');
+    container=codec.includes('matroska')?'matroska':codec.includes('mp4')?'mp4':'webm';
+    const r=new MediaRecorder(streamMedia,{mimeType:codec,videoBitsPerSecond:bitrate(s),audioBitsPerSecond:160000});
+    stream=input;recorder=r;chunkQueue=Promise.resolve();activeAudio=captureMode==='native'?true:audioTracks.length>0;
+    r.addEventListener('dataavailable',ev=>{if(!ev.data.size)return;const blob=ev.data;pendingBytes+=blob.size;
+      // Bounded queue: never let blob copies pile up in renderer memory.
+      if(pendingBytes>24*1048576){pendingBytes-=blob.size;window.aero.captureWarning('Encoder backlog exceeded 24 MB. Replay stopped to protect memory — lower the resolution or quality and start again.');stop().catch(()=>{});return}
+      chunkQueue=chunkQueue.then(async()=>{try{await window.aero.chunk(await blob.arrayBuffer())}finally{pendingBytes=Math.max(0,pendingBytes-blob.size)}}).catch(e=>console.warn('Capture chunk error:',e))});
+    r.addEventListener('error',ev=>{window.aero.captureWarning('Recording error: '+error(ev.error||'Unknown video recording failure'));stop().catch(()=>{})});
+    input.getVideoTracks().forEach(t=>t.addEventListener('ended',()=>stop().catch(()=>{}),{once:true}));
+    await window.aero.start(container);created=true;r.start(500);await window.aero.ready({audioActive:activeAudio});
+  }catch(e){window.aero.captureWarning('Could not start instant replay: '+error(e));if(created)await window.aero.stop().catch(()=>{});if(input)input.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});stream=null;recorder=null;micStream=null;streamAudioContext=null;activeAudio=false}
+ finally{starting=false}}
+let streamAudioContext=null;
+async function stop(){if(stopping)return;stopping=true;
+ try{if(recorder&&recorder.state!=='inactive'){const r=recorder;const done=new Promise(resolve=>r.addEventListener('stop',resolve,{once:true}));r.stop();await done}await chunkQueue;
+  await window.aero.stop();
+  if(stream)stream.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});
+ }finally{recorder=null;stream=null;micStream=null;streamAudioContext=null;activeAudio=false;pendingBytes=0;stopping=false}}
+async function toggle(){if(starting||stopping)return;if(recorder)await stop();else await start()}
+async function reconfigure({id,patch}){try{state=await window.aero.state();const changes=patch||{};const captureKeys=['resolution','fps','quality','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const changed=k=>k in changes&&String(changes[k]??'')!==String(state.settings[k]??'');const modified=captureKeys.some(changed);const active=!!recorder;
+   if(active&&modified)await stop();const next={...changes};for(const k of captureKeys)if(!changed(k))delete next[k];await window.aero.settings(next);if(active&&modified){await start();if(!recorder)throw Error('Replay could not restart with the new settings.')}
+   window.aero.completeReconfigure({id,ok:true});
+ }catch(e){window.aero.completeReconfigure({id,ok:false,error:error(e)})}}
+window.aero.on('capture-command',async msg=>{try{if(msg?.action==='start')await start();else if(msg?.action==='toggle')await toggle();else if(msg?.action==='reconfigure')await reconfigure(msg)}catch(e){window.aero.captureWarning(error(e))}});
+(async()=>{state=await window.aero.state();if(state.settings.autoStart)await start()})().catch(e=>window.aero.captureWarning(error(e)));

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-packed/
+_backups/
+_installer_payload/
+_original/
+bin/*.exe
+*.log

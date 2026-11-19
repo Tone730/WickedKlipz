@@ -1,0 +1,19 @@
+{
+  "name": "aero-clips-dev",
+  "version": "0.8.3",
+  "private": true,
+  "description": "Development workspace for Aero Clips 0.8.3 recovered from the shipped Windows installer",
+  "scripts": {
+    "dev": "electron app",
+    "pack": "node tools/pack-asar.js",
+    "verify": "node tools/verify.js",
+    "patch": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\patch-installed.ps1",
+    "restore": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\restore-installed.ps1",
+    "dist": "electron-builder --win --x64 --config electron-builder.yml"
+  },
+  "devDependencies": {
+    "@electron/asar": "4.3.2",
+    "electron": "45.2.3",
+    "electron-builder": "26.18.0"
+  }
+}

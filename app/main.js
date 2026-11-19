@@ -1,0 +1,242 @@
+'use strict';
+const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen}=require('electron');
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
+const {DURATIONS,DEFAULT_SETTINGS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim}=require('./lib/clip-utils');
+const {createUpdater}=require('./lib/updater');
+const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
+app.setAppUserModelId('com.aerodevelopment.clips');
+// Performance switches: keep the hidden capture worker painting, keep compositing on the GPU and
+// stop the Windows occlusion heuristic from throttling always-on-top / hidden windows.
+app.commandLine.appendSwitch('disable-features','CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('force_high_performance_gpu');
+// Route MediaRecorder through Chromium's platform video encoder so H.264 runs on NVENC instead of CPU.
+app.commandLine.appendSwitch('enable-features','MediaRecorderUseMediaVideoEncoder');
+const pathBase=()=>app.getPath('userData');
+const settingsFile=()=>path.join(pathBase(),'settings.json');
+const catalogFile=()=>path.join(pathBase(),'clips.json');
+const outputDir=()=>{let d=settings.output||path.join(app.getPath('videos'),'Aero Clips');fs.mkdirSync(d,{recursive:true});return d};
+const error=e=>e instanceof Error?e.message:String(e);
+function read(file,defaultValue){try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch{return defaultValue}}
+function write(file,data){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.tmp';fs.writeFileSync(tmp,JSON.stringify(data,null,2));fs.renameSync(tmp,file)}
+function unique(file){let i=2,result=file;while(fs.existsSync(result)){const p=path.parse(file);result=path.join(p.dir,p.name+'_'+i+++p.ext)}return result}
+function icon(){return path.join(__dirname,'assets','icon.ico')}
+function ffmpegPath(){if(app.isPackaged&&process.platform==='win32')return path.join(process.resourcesPath,'bin','ffmpeg.exe');return require('ffmpeg-static')}
+function verifyFFmpeg(){const bin=ffmpegPath();if(!bin||!fs.existsSync(bin))throw Error('Bundled FFmpeg could not be located. Rebuild the installer with BUILD_WINDOWS_INSTALLER.bat. The recorder never needs OBS or a separate FFmpeg installation.');return bin}
+let settings={...DEFAULT_SETTINGS},clips=[],win=null,captureWin=null,side=null,toast=null,tray=null,shouldQuit=false;
+let recording=false,engine=null,liveSource='',audioActive=false,processing=false,queue=Promise.resolve(),hotkeyStatuses={},savedLocks=new Set(),saveTasks=0;
+const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','AeroAudio.exe'):path.join(__dirname,'native','AeroAudio','publish','AeroAudio.exe');
+const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
+let backend='default-loopback';
+function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
+function state(){let memoryMB=null;try{memoryMB=Math.round(app.getAppMetrics().reduce((sum,m)=>sum+(m.memory?.workingSetSize||0),0)/1024)}catch{}return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB,audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Dedicated capture worker • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath()))}}
+function update(){send('state',state());rebuildTray()}
+function notice(title,body='',onScreen=true){send('notice',{title,body});if(settings.notifications&&Notification.isSupported())try{new Notification({title,body,icon:icon(),silent:false}).show()}catch{}
+  if(onScreen&&settings.toastOverlay)showToast(title,body)
+}
+function makeWindow(){
+  win=new BrowserWindow({width:1480,height:920,minWidth:1050,minHeight:710,show:false,frame:false,backgroundColor:'#0c0b10',icon:icon(),title:'Aero Clips',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false}});
+  win.loadFile('index.html');win.once('ready-to-show',()=>{if(!process.argv.includes('--hidden'))win.show()});
+  // Important: destroying the heavy dashboard releases video decoders and renderer memory.
+  // Capture runs in its own hidden renderer and continues in the Windows tray.
+  const discard=()=>{const old=win;if(old&&old===win&&!old.isDestroyed()){win=null;old.destroy()}};
+  win.on('close',e=>{if(!shouldQuit){e.preventDefault();discard()}});
+  win.on('minimize',e=>{e.preventDefault();discard()});
+  win.webContents.on('did-finish-load',()=>{update();send('library',listClips())});
+}
+function makeCaptureWindow(){
+  captureWin=new BrowserWindow({show:false,width:80,height:80,frame:false,skipTaskbar:true,paintWhenInitiallyHidden:true,backgroundColor:'#060607',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false,backgroundThrottling:false}});
+  captureWin.loadFile('capture.html');
+  captureWin.webContents.on('render-process-gone',(_e,info)=>{recordStop().catch(()=>{});notice('Capture process exited','Aero Clips capture worker stopped ('+info.reason+'). Please restart the app.')});
+}
+function sendCapture(data){if(!captureWin||captureWin.isDestroyed())throw Error('Background capture process is not available. Restart Aero Clips.');captureWin.webContents.send('capture-command',data)}
+function openWindow(tab){if(!win||win.isDestroyed())makeWindow();win.show();win.focus();if(tab){if(win.webContents.isLoading())win.webContents.once('did-finish-load',()=>win?.webContents.send('show-tab',tab));else win.webContents.send('show-tab',tab)}}
+function sideBounds(open){const d=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()),r=d.workArea;return {x:Math.round(r.x+r.width-(open?397:0)),y:Math.round(r.y+20),width:386,height:Math.min(812,r.height-40)}}
+function makeSide(){side=new BrowserWindow({...sideBounds(false),frame:false,transparent:true,resizable:false,show:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#00000000',icon:icon(),webPreferences:{preload:path.join(__dirname,'preload.js'),nodeIntegration:false,contextIsolation:true,sandbox:false,backgroundThrottling:false}});side.loadFile('overlay.html');side.setContentProtection(true);side.on('closed',()=>side=null);side.webContents.on('did-finish-load',update)}
+let sideAnimation=null;
+function slide(open){if(!side||side.isDestroyed())makeSide();if(sideAnimation){clearInterval(sideAnimation);sideAnimation=null}const from=side.getBounds().x;const to=sideBounds(open).x;const target=sideBounds(open);side.setBounds({...target,x:from});if(open){side.show();side.focus();side.setAlwaysOnTop(true,'screen-saver')}
+  let i=0;sideAnimation=setInterval(()=>{if(!side||side.isDestroyed()){clearInterval(sideAnimation);sideAnimation=null;return}i++;const t=Math.min(1,i/11),k=1-Math.pow(1-t,3);try{side.setPosition(Math.round(from+(to-from)*k),target.y)}catch{}if(t>=1){clearInterval(sideAnimation);sideAnimation=null;if(!open){const old=side;side=null;old.destroy()}}},15)}
+function toggleSide(){if(side&&!side.isDestroyed()&&side.isVisible())slide(false);else slide(true)}
+let toastTimer=null;
+function showToast(title,body){const r=screen.getPrimaryDisplay().workArea;const bounds={x:r.x+r.width-385,y:r.y+23,width:365,height:108};
+  // Reuse one toast window: spawning a fresh renderer for every notice caused avoidable lag spikes.
+  if(!toast||toast.isDestroyed()){toast=new BrowserWindow({...bounds,transparent:true,frame:false,focusable:false,alwaysOnTop:true,skipTaskbar:true,resizable:false,webPreferences:{sandbox:true,nodeIntegration:false}});toast.setIgnoreMouseEvents(true,{forward:true});toast.setContentProtection(true)}
+  else toast.setBounds(bounds);
+  const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const html=`<html><body style="margin:0;background:transparent;font:14px Segoe UI,Arial;color:#fff"><div style="border:1px solid #9a3445;border-radius:17px;background:#171318ee;padding:15px 19px;box-shadow:0 10px 28px #0008"><b style="color:#ff536a;font-size:11px;letter-spacing:1.4px">● AERO CLIPS</b><div style="font-weight:700;margin-top:6px">${esc(title)}</div><div style="color:#b9aeb4;font-size:11px;margin-top:6px">${esc(body)}</div></div></body></html>`;
+  toast.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent(html));toast.showInactive();
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>{if(toast&&!toast.isDestroyed())toast.hide()},3400)}
+function keys(){globalShortcut.unregisterAll();const targets=[['clipHotkey','Save clip',()=>saveReplay().catch(e=>notice('Clip failed',error(e)))],['durationHotkey','Change duration',cycleDuration],['bufferHotkey','Start/stop',()=>requestCaptureToggle()],['overlayHotkey','Side panel',toggleSide]],seen=new Set(),statuses={};
+  for(const [prop,name,handler] of targets){const key=settings[prop];if(!validateHotkey(key)){statuses[name]='Invalid accelerator';continue}if(seen.has(key.toLowerCase())){statuses[name]='Already assigned';continue}seen.add(key.toLowerCase());try{statuses[name]=globalShortcut.register(key,handler)?'Active':'Reserved by Windows or another app'}catch(e){statuses[name]=error(e)}}hotkeyStatuses=statuses;update()}
+function requestCaptureToggle(){try{sendCapture({action:'toggle'})}catch(e){notice('Capture control failed',error(e))}}
+function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settings.duration=DURATIONS[(index+1)%DURATIONS.length];write(settingsFile(),settings);update();notice('Replay length changed',fmt(settings.duration),false)}
+let rebuildTray=()=>{};
+function makeTray(){tray=new Tray(icon());tray.setToolTip('Aero Clips — Standalone instant replays');rebuildTray=()=>tray.setContextMenu(Menu.buildFromTemplate([
+  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:'Open Aero Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
+  {type:'separator'},{label:'Open Clip Folder',click:()=>shell.openPath(outputDir())},{label:'Quit',click:()=>{shouldQuit=true;app.quit()}}
+  ]));rebuildTray();tray.on('click',toggleSide);tray.on('double-click',()=>openWindow())}
+async function sources(){const raw=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});return raw.filter(s=>s.id.startsWith('screen:')||!(/aero clips/i.test(s.name))).map(s=>({id:s.id,name:s.name,kind:s.id.startsWith('screen:')?'desktop':'game'}))}
+function setCaptureHandler(){session.defaultSession.setDisplayMediaRequestHandler(async(_request,callback)=>{try{const sourceList=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});
+  const desired=sourceList.find(s=>s.id===settings.captureSourceId)||sourceList.find(s=>s.name===settings.captureSourceName)||(settings.captureSourceId?null:sourceList.find(s=>settings.captureMode==='desktop'?s.id.startsWith('screen:'):!s.id.startsWith('screen:')&&!/aero clips/i.test(s.name)));
+  if(!desired)throw Error('Selected capture source is unavailable; choose a different display or game window.');liveSource=desired.name;callback({video:desired,audio:process.platform==='win32'&&['system','both'].includes(settings.audioMode)&&!nativeAudioAvailable()?'loopback':undefined});update();
+  }catch(e){console.error('Capture source failure:',error(e));callback(null)}},{useSystemPicker:false})}
+function recordDir(){const base=path.join(pathBase(),'buffer');fs.mkdirSync(base,{recursive:true});return base}
+async function recordStart(container='webm'){
+  if(engine)throw Error('Replay is already starting or active.');verifyFFmpeg();
+  const dir=path.join(recordDir(),`session_${Date.now()}`);fs.mkdirSync(dir,{recursive:true});
+  const useNative=nativeAudioAvailable()&&['system','both'].includes(settings.audioMode);
+  if(!useNative&&settings.audioDeviceId!=='default'&&['system','both'].includes(settings.audioMode))throw Error('Selected output needs AeroAudio.exe. Build the Windows native audio helper first or choose Windows default.');
+  backend=useNative?'wasapi-device':'electron-default';
+  const inputFormat=container==='mp4'?'mp4':container==='matroska'?'matroska':'webm';
+  const args=['-hide_banner','-loglevel','warning','-fflags','+genpts','-f',inputFormat,'-i','pipe:0'];
+  if(useNative){args.push('-thread_queue_size','128','-f','f32le','-ar','48000','-ac','2','-i','pipe:3')}
+  if(useNative&&settings.audioMode==='both')args.push('-filter_complex','[0:a:0][1:a:0]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]','-map','0:v:0','-map','[aout]');
+  else if(useNative)args.push('-map','0:v:0','-map','1:a:0');
+  else args.push('-map','0:v:0','-map','0:a?');
+  args.push('-c:v','copy','-c:a',useNative?'libopus':'copy');
+  if(useNative)args.push('-b:a','128k');
+  args.push('-f','segment','-segment_time','2','-reset_timestamps','1','-segment_format','matroska',path.join(dir,'seg_%09d.mkv'));
+  const child=spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true});
+  const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,bytesDropped:0,overloaded:false,container};engine=ctx;
+  child.stderr.on('data',b=>{ctx.stderr=(ctx.stderr+b.toString()).slice(-3000)});
+  child.on('error',e=>{ctx.alive=false;recording=false;audioActive=false;notice('Capture engine failed',error(e));if(engine===ctx)engine=null;update()});
+  child.on('close',code=>{ctx.alive=false;recording=false;audioActive=false;if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();if(engine===ctx)engine=null;if(!ctx.stopping&&code!==0)notice('Recording stopped unexpectedly',ctx.stderr.slice(-220)||`FFmpeg returned ${code}.`);update()});
+  child.stdin.on('error',e=>{if(!ctx.stopping)console.warn('Aero capture stdin:',error(e))});
+  if(useNative){
+    const helper=spawn(audioPath(),['capture',settings.audioDeviceId||'default'],{stdio:['ignore','pipe','pipe'],windowsHide:true});ctx.audioChild=helper;let audioErrors='';
+    helper.stdout.on('data',chunk=>{if(!ctx.alive||!ctx.child.stdio[3]?.writable)return;const input=ctx.child.stdio[3];if(input.writableLength>1048576){ctx.bytesDropped+=chunk.length;return}try{input.write(chunk)}catch{}});
+    helper.stderr.on('data',b=>{audioErrors=(audioErrors+b.toString()).slice(-1200)});
+    helper.on('error',e=>notice('Audio device error',error(e)));
+    helper.on('close',code=>{if(!ctx.stopping&&code!==0){audioActive=false;update();notice('Selected audio device stopped',audioErrors||`Audio helper code ${code}. Check the output device selection.`)}});
+  }
+  update();return {started:true,source:liveSource};
+}
+function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive)return;if(!data)return;
+  // Zero-copy view: the IPC ArrayBuffer is written straight to FFmpeg without an extra alloc/copy.
+  const buf=ArrayBuffer.isView(data)?Buffer.from(data.buffer,data.byteOffset,data.byteLength):data instanceof ArrayBuffer?Buffer.from(data):Buffer.from(data);
+  if(!buf.length)return;
+  if(ctx.child.stdin.writableLength>16*1048576){if(!ctx.overloaded){ctx.overloaded=true;notice('Capture overloaded','The encoder is falling behind. Lower the resolution or quality, then restart the replay buffer.')}try{ctx.child.stdin.end()}catch{}return}
+  try{ctx.child.stdin.write(buf)}catch(e){console.warn('Chunk write failed:',error(e))}}
+function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');recording=true;liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();notice('Instant replay is live',`${settings.fps} FPS • ${settings.resolution} • up to 5m rolling buffer`,false);return true}
+async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;recording=false;audioActive=false;engine=null;try{ctx.audioChild?.kill()}catch{};try{ctx.child.stdio[3]?.end()}catch{};try{ctx.child.stdin.end()}catch{}update();return true}
+function prune(){const ctx=engine;if(!ctx)return;for(const s of staleSegments(listSegments(ctx.dir),Date.now(),335000,savedLocks)){try{fs.unlinkSync(s.path)}catch{}}}
+function catalog(item){clips.unshift(item);write(catalogFile(),clips);send('library',listClips());return item}
+
+function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers})=>({id,name,size,created,duration,kind,markers:markers||[]}))}
+function safeClip(id){const c=clips.find(x=>x.id===String(id));if(!c||!fs.existsSync(c.path))throw Error('Clip file is missing. Refresh your clip library.');return c}
+function ffmpeg(args,{progress}={}){verifyFFmpeg();return new Promise((resolve,reject)=>{const cmd=spawn(ffmpegPath(),['-hide_banner','-nostdin',...args],{windowsHide:true}),lines=[];let settled=false;
+    cmd.stderr.on('data',d=>{const t=d.toString();lines.push(t);if(lines.length>30)lines.shift();if(progress)progress(t)});
+    cmd.on('error',e=>{if(!settled){settled=true;reject(Error('Cannot start bundled FFmpeg: '+error(e)))}});
+    cmd.on('close',code=>{if(settled)return;settled=true;code===0?resolve(lines.join('')):reject(Error('FFmpeg exited with code '+code+': '+lines.join('').slice(-850)))})})}
+async function durationOf(file){try{await ffmpeg(['-i',file]);}catch(e){const m=error(e).match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);if(m)return +m[1]*3600+ +m[2]*60+ +m[3]}return 0}
+async function saveReplay(){const ctx=engine;if(!ctx||!recording)throw Error('Start the replay buffer before saving a clip.');const segments=selectSegments(listSegments(ctx.dir),settings.duration,Date.now(),true);if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
+  const wanted=settings.duration;saveTasks++;update();notice('Replay captured',`Saving up to ${fmt(wanted)} in the background…`,false);
+  const ext=ctx.container==='webm'?'webm':'mkv',muxer=ctx.container==='webm'?'webm':'matroska';
+  const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Aero_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
+    try{paths=selectSegments(listSegments(ctx.dir),wanted,Date.now(),!!engine).map(x=>x.path);if(!paths.length)throw Error('No complete replay segments yet. Try saving again in a few seconds.');for(const p of paths)savedLocks.add(p);fs.writeFileSync(manifest,concatListContent(paths),'utf8');
+      // Fast stream copy. A few seconds of segment-boundary tolerance may remain; never re-encode gameplay while capturing.
+      await ffmpeg(['-y','-f','concat','-safe','0','-i',manifest,'-map','0:v:0','-map','0:a?','-c','copy','-f',muxer,out]);
+      if(!fs.existsSync(out)||fs.statSync(out).size<1500)throw Error('Replay result is empty');
+      // Stream-copy only the last requested seconds; keyframe boundaries can add ~1–2 seconds.
+      const measured=await durationOf(out);const trimmed=out+'.short.'+ext;
+      if(measured>wanted+2){try{
+        await ffmpeg(['-y','-sseof',`-${wanted}`,'-i',out,'-map','0:v:0','-map','0:a?','-c','copy','-f',muxer,trimmed]);
+        if(fs.existsSync(trimmed)&&fs.statSync(trimmed).size>1500){fs.unlinkSync(out);fs.renameSync(trimmed,out)}
+      }catch(e){console.warn('Aero Clips: unable to trim exactly to replay length:',error(e))}finally{try{fs.unlinkSync(trimmed)}catch{}}}
+      const seconds=Math.min(wanted,measured)||Math.min(wanted,Math.max(1,Math.round((Date.now()-ctx.started)/1000)));
+      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:seconds,kind:'original'});
+      notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);return item;
+    }catch(e){try{fs.unlinkSync(out)}catch{};notice('Replay save failed',error(e).slice(0,180));throw e}
+    finally{try{fs.unlinkSync(manifest)}catch{}for(const p of paths)savedLocks.delete(p);saveTasks--;update()}};
+  // Do not block hotkey events or gameplay while another save is finishing.
+  const next=queue.then(job);queue=next.catch(()=>{});return {queued:true,segments:segments.length,requestedDuration:wanted}
+}
+
+async function findAudioHighlights(id){
+  const c=safeClip(id);if(processing)throw Error('Finish your Discord export first.');processing=true;update();let output='';
+  try{await ffmpeg(['-i',c.path,'-vn','-ac','1','-af','astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Peak_level','-f','null','-'],{progress:chunk=>{output=(output+chunk).slice(-4000000)}});
+    let timestamp=0,last=-12;const marks=[];
+    for(const line of output.split(/\r?\n/)){
+      const t=line.match(/pts_time:([\d.]+)/);if(t)timestamp=+t[1];
+      const peak=line.match(/lavfi\.astats\.Overall\.Peak_level=(-?[\d.]+)/);
+      if(peak&&+peak[1]>=-2.5&&timestamp-last>=11&&timestamp>3){marks.push({seconds:Math.round(timestamp),label:'Audio peak'});last=timestamp}
+    }
+    c.markers=marks.slice(0,40);write(catalogFile(),clips);send('library',listClips());notice('Highlight scan complete',`${c.markers.length} loud moments flagged. Check the timestamps manually.`,false);return c.markers;
+  }catch(e){throw Error('Audio highlight scan failed: '+error(e))}finally{processing=false;update()}
+}
+function runExport(clip,target,trim){const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,target),out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_discord.mp4'));
+  const task=async()=>{processing=true;update();let lastErr=null;
+    try{for(let i=0;i<4;i++){const kbps=Math.max(75,Math.floor(o.videoKbps*Math.pow(.74,i)));
+      const seek=trimmed?['-ss',String(trimmed.start),'-t',String(trimmed.duration)]:[];
+      const args=['-y',...seek,'-i',clip.path,'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=fast_bilinear`,'-r',String(o.fps),'-c:v','libx264','-preset','veryfast','-threads','2','-b:v',`${kbps}k`,'-maxrate',`${Math.round(kbps*1.07)}k`,'-bufsize',`${kbps*2}k`,'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out];
+      try{await ffmpeg(args,{progress:line=>{const match=[...line.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)].pop();if(match){const sec=+match[1]*3600+ +match[2]*60+ +match[3];send('progress',{value:Math.min(99,Math.floor(sec/Math.max(1,dur)*100)),label:'Compressing Discord MP4…'})}}})}catch(e){lastErr=e;throw e}
+      if(fs.statSync(out).size<=o.targetBytes){const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:await durationOf(out)||dur,kind:'discord'});send('progress',{value:100,label:'MP4 is ready'});notice('Discord MP4 ready',`${human(st.size)} • ${fmt(item.duration)}`);return item}
+      send('progress',{value:0,label:'Reducing bitrate to meet attachment limit…'});
+    }throw Error(`Export exceeds ${target} MB even after compression; select a larger limit or shorten the clip.`)}catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Discord export failed: '+error(lastErr||e))}finally{processing=false;update()}};
+  if(processing)throw Error('Another export is already running.');return task()
+}
+const captureRequests=new Map();let captureSequence=0;
+function reconfigureCapture(patch){
+  if(!captureWin||captureWin.isDestroyed())return Promise.reject(Error('Capture worker is not available.'));
+  return new Promise((resolve,reject)=>{
+    const id=String(++captureSequence);
+    const timer=setTimeout(()=>{captureRequests.delete(id);reject(Error('Capture update timed out. Check the recorder state.'))},30000);
+    captureRequests.set(id,{resolve,reject,timer});captureWin.webContents.send('capture-command',{action:'reconfigure',id,patch});
+  });
+}
+ipcMain.on('capture-reconfigure-done',(event,response)=>{
+  if(!captureWin||event.sender!==captureWin.webContents)return;
+  const req=captureRequests.get(String(response?.id));if(!req)return;
+  clearTimeout(req.timer);captureRequests.delete(String(response.id));
+  if(response.ok)req.resolve(state());else req.reject(Error(response.error||'Capture settings could not be applied'));
+});
+let updater=null;
+function startUpdates(){
+  updater=createUpdater({
+    onStatus:status=>send('update',status),
+    onReady:async status=>{
+      const options={type:'info',title:'Aero Clips update ready',message:`Aero Clips ${status.version} is ready to install.`,detail:(status.notes||'Restart to finish updating. Your clips, settings and hotkeys are kept.').slice(0,1400),buttons:['Restart & install','Later'],defaultId:0,cancelId:1,noLink:true};
+      try{
+        const answer=win&&!win.isDestroyed()?await dialog.showMessageBox(win,options):await dialog.showMessageBox(options);
+        if(answer.response===0&&updater)updater.install();
+      }catch(e){console.warn('Update prompt failed:',error(e))}
+    }
+  });
+  updater.start();
+}
+app.whenReady().then(()=>{
+  if(process.platform!=='win32')console.warn('Aero Clips is intended for Windows; video capture/audio loopback needs Windows validation.');
+  if(!app.requestSingleInstanceLock()){app.quit();return}
+  app.on('second-instance',()=>openWindow());settings=normalizeSettings(DEFAULT_SETTINGS,read(settingsFile(),{}));clips=read(catalogFile(),[]).filter(c=>c&&typeof c.path==='string');
+  setCaptureHandler();makeCaptureWindow();if(!process.argv.includes('--hidden'))makeWindow();
+  session.defaultSession.setPermissionRequestHandler((contents,permission,callback)=>{
+    // Only the bundled local capture view gets display / microphone permission.
+    const trusted=!!captureWin&&!captureWin.isDestroyed()&&contents.id===captureWin.webContents.id;
+    callback(trusted&&['display-capture','media'].includes(permission));
+  });
+  makeTray();keys();setInterval(prune,3000).unref();app.on('activate',()=>openWindow());startUpdates();
+}).catch(e=>{dialog.showErrorBox('Aero Clips',error(e));app.quit()});
+app.on('before-quit',()=>{shouldQuit=true;if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{}}});app.on('will-quit',()=>globalShortcut.unregisterAll());app.on('window-all-closed',()=>{});
+function outputDevices(){return new Promise(resolve=>{
+  if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture needs the AeroAudio helper included in a Windows build.'});return}
+  const proc=spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']});let data='',err='';const timeout=setTimeout(()=>{proc.kill();resolve({available:false,devices:[],note:'Audio device lookup timed out.'})},5000);
+  proc.stdout.on('data',b=>{data=(data+b.toString()).slice(0,100000)});proc.stderr.on('data',b=>{err=(err+b.toString()).slice(-500)});
+  proc.on('error',e=>{clearTimeout(timeout);resolve({available:false,devices:[],note:error(e)})});proc.on('close',code=>{clearTimeout(timeout);try{const parsed=JSON.parse(data);if(code!==0||!Array.isArray(parsed.devices))throw Error(err||'Invalid audio device response');resolve({available:true,devices:[{id:'default',name:'Follow Windows default playback output',default:true},...parsed.devices],note:'WASAPI loopback captures playback from the selected output device.'})}catch(e){resolve({available:false,devices:[],note:error(e)})}})
+})}
+ipcMain.handle('state',()=>state());ipcMain.handle('sources',()=>sources());
+ipcMain.handle('audio-devices',()=>outputDevices());
+ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mode))return 'browser';if(id!=='default'&&!nativeAudioAvailable())throw Error('Selected audio output requires the bundled Windows AeroAudio helper.');return nativeAudioAvailable()?'native':'browser'});
+ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Aero Clips capture',String(details).slice(0,280))});
+
+ipcMain.handle('capture-reconfigure',(_ev,patch)=>reconfigureCapture(patch||{}));
+ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
+ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
+ipcMain.handle('clips',()=>listClips());ipcMain.handle('clip-url',(_e,id)=>pathToFileURL(safeClip(id).path).href);ipcMain.handle('open-clip',(_e,id)=>shell.showItemInFolder(safeClip(id).path));ipcMain.handle('export',(_e,id,mb,trim)=>runExport(safeClip(id),Math.max(8,Math.min(500,+mb||settings.discordMB)),trim));
+ipcMain.handle('highlights',(_e,id)=>findAudioHighlights(id));ipcMain.handle('delete-clip',async(_e,id)=>{const c=safeClip(id);const response=await dialog.showMessageBox(win,{message:'Delete this clip permanently?',detail:c.name,buttons:['Cancel','Delete'],defaultId:0,cancelId:0});if(response.response!==1)return false;fs.unlinkSync(c.path);clips=clips.filter(x=>x.id!==id);write(catalogFile(),clips);send('library',listClips());return true});
+ipcMain.handle('choose-folder',async()=>{const p=await dialog.showOpenDialog(side?.isVisible()?side:win,{properties:['openDirectory','createDirectory']});return p.canceled?null:p.filePaths[0]});ipcMain.handle('open-folder',()=>shell.openPath(outputDir()));
+ipcMain.handle('side',()=>toggleSide());ipcMain.handle('side-hide',()=>slide(false));ipcMain.handle('toggle-capture',()=>{requestCaptureToggle();return true});ipcMain.handle('window',(_e,action)=>{if(action==='minimize')win.minimize();else if(action==='hide'){const target=win;win=null;target.destroy()}else if(action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();else if(action==='show')openWindow();else if(action==='library')openWindow('library');else if(action==='settings')openWindow('settings')});
+ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev'});
+ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev'});
+ipcMain.handle('update-install',()=>updater?updater.install():false);
+ipcMain.handle('open-url',async(_e,url)=>{let parsed;try{parsed=new URL(String(url||''))}catch{throw Error('Invalid link.')}if(parsed.protocol!=='https:'||!['discord.gg','discord.com','www.discord.com'].includes(parsed.hostname))throw Error('Only Discord invite links can be opened.');await shell.openExternal(parsed.href);return true});

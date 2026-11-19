@@ -1,0 +1,11 @@
+{
+  "name": "aero-clips",
+  "version": "0.8.3",
+  "private": true,
+  "description": "Aero Clips — standalone Windows recording and replay, auto-start instant replay, fully independent side panel and Discord MP4 export",
+  "main": "main.js",
+  "dependencies": {
+    "electron-updater": "^6.8.11",
+    "ffmpeg-static": "^5.2.0"
+  }
+}

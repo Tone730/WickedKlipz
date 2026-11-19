@@ -1,0 +1,32 @@
+'use strict';
+const DURATIONS=Object.freeze([15,30,60,120,300]);
+const DEFAULT_SETTINGS=Object.freeze({
+  duration:60,discordMB:24,clipHotkey:'CommandOrControl+Shift+S',durationHotkey:'CommandOrControl+Shift+D',bufferHotkey:'CommandOrControl+Shift+R',overlayHotkey:'Alt+Z',
+  captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:60,quality:'balanced',resolution:'1080p',
+  notifications:true,toastOverlay:true,launchAtLogin:false,autoStart:true,audioMode:'system',audioDeviceId:'default',output:''
+});
+const validKey=/^(?:[A-Z0-9]|F(?:[1-9]|1\d|2[0-4])|Up|Down|Left|Right|Space|Esc|Enter|Tab|Backspace|Delete|Insert|Home|End|PageUp|PageDown|Plus|Minus|Comma|Period|Slash|Backslash|Num\d|MediaPlayPause|MediaNextTrack|MediaPreviousTrack|\[|\]|Quote|Semicolon)$/i;
+function validateHotkey(s){if(typeof s!=='string'||s.length>70)return false;const arr=s.split('+').map(x=>x.trim());if(!arr.length||arr.some(x=>!x))return false;const last=arr.pop();const modifiers=['ctrl','control','command','commandorcontrol','alt','option','shift','super','meta','cmd'];return validKey.test(last)&&arr.every(x=>modifiers.includes(x.toLowerCase()));}
+function normalizeSettings(current,patch={}){
+  const out={...DEFAULT_SETTINGS,...current};
+  if('duration'in patch&&Number.isInteger(+patch.duration)&&+patch.duration>=15&&+patch.duration<=300)out.duration=+patch.duration;
+  if('discordMB'in patch&&Number.isFinite(+patch.discordMB))out.discordMB=Math.min(500,Math.max(8,Math.floor(+patch.discordMB)));
+  for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
+  for(const key of ['notifications','toastOverlay','launchAtLogin','autoStart'])if(key in patch)out[key]=!!patch[key];
+  if('audioMode'in patch&&['none','system','mic','both'].includes(patch.audioMode))out.audioMode=patch.audioMode;
+  if('audioDeviceId'in patch&&typeof patch.audioDeviceId==='string'&&patch.audioDeviceId.length<512)out.audioDeviceId=patch.audioDeviceId;
+  if('captureMode'in patch&&['desktop','game'].includes(patch.captureMode))out.captureMode=patch.captureMode;
+  if('captureSourceId'in patch&&typeof patch.captureSourceId==='string'&&patch.captureSourceId.length<300)out.captureSourceId=patch.captureSourceId;
+  if('captureSourceName'in patch&&typeof patch.captureSourceName==='string'&&patch.captureSourceName.length<300)out.captureSourceName=patch.captureSourceName;
+  if('fps'in patch&&[30,60].includes(+patch.fps))out.fps=+patch.fps;
+  if('quality'in patch&&['efficient','balanced','high'].includes(patch.quality))out.quality=patch.quality;
+  if('resolution'in patch&&['720p','1080p','1440p','native'].includes(patch.resolution))out.resolution=patch.resolution;
+  if('output'in patch&&typeof patch.output==='string'&&patch.output.length<1024)out.output=patch.output;
+  return out;
+}
+function fmt(s){s=Math.max(0,Math.round(+s||0));return s>=60?`${Math.floor(s/60)}m${s%60?' '+s%60+'s':''}`:`${s}s`}
+function human(bytes){return (bytes/1048576).toFixed(1)+' MB'}
+function estimateOutput(sec,targetMB){const duration=Math.max(1,+sec||1),bytes=Math.max(8,Math.min(500,+targetMB||24))*1048576;const totalKbps=Math.floor(bytes*8*0.84/duration/1000);const audioKbps=totalKbps<400?48:totalKbps<750?64:96;const videoKbps=Math.max(90,totalKbps-audioKbps);const width=videoKbps<380?640:videoKbps<800?854:videoKbps<1500?960:videoKbps<3400?1280:1920;return {targetBytes:bytes,videoKbps,audioKbps,width,fps:videoKbps<1250?30:60}}
+function mediaBitrate(settings){const base={efficient:8000000,balanced:14000000,high:22000000}[settings.quality]||14000000;const factor={'720p':0.65,'1080p':1,'1440p':1.55,native:1}[settings.resolution]||1;return Math.round(base*factor*(settings.fps===30?0.7:1));}
+function normalizeTrim(duration,start,end){const total=Number(duration);if(!Number.isFinite(total)||total<=0)return null;let a=Number(start),b=Number(end);if(!Number.isFinite(a))a=0;if(!Number.isFinite(b))b=total;a=Math.max(0,Math.min(a,total));b=Math.max(0,Math.min(b,total));if(b-a<0.5)return null;return {start:+a.toFixed(2),end:+b.toFixed(2),duration:+(b-a).toFixed(2)}}
+module.exports={DURATIONS,DEFAULT_SETTINGS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,mediaBitrate,normalizeTrim};

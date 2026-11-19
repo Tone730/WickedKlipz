@@ -1,0 +1,35 @@
+appId: com.aerodevelopment.clips
+productName: Aero Clips
+copyright: Copyright © Aero Development
+
+directories:
+  app: app
+  output: dist
+  buildResources: build
+
+files:
+  - "**/*"
+  - "!**/*.md"
+
+asar:
+  unpack: "**/node_modules/ffmpeg-static/**/*"
+
+extraResources:
+  - from: bin
+    to: bin
+    filter:
+      - "**/*"
+
+win:
+  target:
+    - nsis
+
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  artifactName: "AeroClips-Setup-${version}.${ext}"
+
+publish:
+  provider: generic
+  url: https://github.com/cameronjamari68-cell/aero-clips/releases/latest/download

@@ -112,8 +112,9 @@ the official release.
 - The original private repository and build scripts (`BUILD_WINDOWS_INSTALLER.bat`,
   `PUSH_UPDATE.bat`, referenced in comments/UI) were **not** shipped. `electron-builder.yml`
   here is a reconstruction from the installed layout and update metadata.
-- `AeroAudio.exe` is a compiled C++/WASAPI helper. Only the binary is available; changes to
-  per-device audio capture require rebuilding that helper separately.
+- `AeroAudio.exe` is a compiled native helper. Only the binary is available — REA confirmed a
+  PE32+ x64 image with no CLI metadata (SHA-256 `e97b3c7422aa270a8c9531717556622230101587b99534aed1d1542bc209da5c`),
+  so there is no managed source to decompile. Per-device audio changes require rebuilding it.
 - REA static analysis of the eight first-party source files completed with no parse failures
   (19,562 AST nodes, 127 findings). It does not observe runtime behavior; node_modules were
   inventoried but not analyzed in detail.

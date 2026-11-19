@@ -48,6 +48,20 @@ for (const file of scanFiles) {
 console.log('Branding          :', leftovers.length ? `FAIL — ${leftovers.length} old-name reference(s)` : 'OK (no old-name references)');
 if (leftovers.length) { console.log('  ' + leftovers.slice(0, 10).join('\n  ')); process.exitCode = 1; }
 
+// Version and performance-path guards.
+const staleVersion = [];
+const oldVersion = new RegExp('v0' + '\\.8', 'i'); // built at runtime so this file passes its own scan
+for (const file of scanFiles) {
+  const text = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+  text.forEach((line, i) => { if (oldVersion.test(line)) staleVersion.push(`${path.relative(root, file)}:${i + 1}`); });
+}
+console.log('Version string      :', staleVersion.length ? `FAIL — ${staleVersion.length} stale version reference(s)` : 'OK (v1.0)');
+if (staleVersion.length) { console.log('  ' + staleVersion.slice(0, 10).join('\n  ')); process.exitCode = 1; }
+const mainSrc = fs.readFileSync(path.join(working, 'main.js'), 'utf8');
+const fastExport = /h264_amf/.test(mainSrc) && /preferredEncoder/.test(mainSrc) && /flags=bicubic/.test(mainSrc);
+console.log('GPU export path     :', fastExport ? 'OK (auto-detect + software fallback)' : 'FAIL');
+if (!fastExport) process.exitCode = 1;
+
 const indexHtml = fs.readFileSync(path.join(working, 'index.html'), 'utf8');
 const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');

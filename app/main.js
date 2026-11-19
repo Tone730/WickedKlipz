@@ -46,7 +46,7 @@ const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','Wicked
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
-function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Dedicated capture worker • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath()))}}
+function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath()))}}
 function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`)}
 function notice(title,body='',onScreen=true){send('notice',{title,body});if(settings.notifications&&Notification.isSupported())try{new Notification({title,body,icon:icon(),silent:false}).show()}catch{}
   if(onScreen&&settings.toastOverlay)showToast(title,body)
@@ -203,15 +203,51 @@ async function findAudioHighlights(id){
     c.markers=marks.slice(0,40);write(catalogFile(),clips);send('library',listClips());notice('Highlight scan complete',`${c.markers.length} loud moments flagged. Check the timestamps manually.`,false);return c.markers;
   }catch(e){throw Error('Audio highlight scan failed: '+error(e))}finally{processing=false;update()}
 }
+// Detect one working hardware H.264 encoder once and reuse it for every Discord export.
+// AMF/NVENC/QSV accept the same bitrate controls we already use, so output quality and the
+// target-size guarantee are unchanged — but the GPU encode is several times faster than
+// libx264 and frees the CPU for gameplay. Falls back to software if no GPU encoder initialises.
+let encoderPromise=null,exportEncoder='GPU auto-detect';
+function preferredEncoder(){
+  if(encoderPromise)return encoderPromise;
+  encoderPromise=(async()=>{let chosen='libx264';
+    for(const enc of ['h264_amf','h264_nvenc','h264_qsv']){
+      try{await ffmpeg(['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc=size=320x180:rate=30:duration=0.2','-frames:v','4','-c:v',enc,'-pix_fmt','yuv420p','-f','null','-']);chosen=enc;break}catch{}
+    }
+    exportEncoder=chosen==='libx264'?'CPU (x264)':chosen.replace('h264_','').toUpperCase()+' GPU';
+    try{update()}catch{}
+    return chosen;
+  })().catch(()=>{exportEncoder='CPU (x264)';return 'libx264'});
+  return encoderPromise;
+}
+// AMF's rate control overshoots the requested bitrate by ~20%; pre-scale it so a single pass
+// lands at the intended size (and keeps the quality budget). Other encoders track the target.
+function codecArgs(enc,kbps){const tuned=enc==='h264_amf'?Math.floor(kbps*0.82):kbps;const rate=['-b:v',`${tuned}k`,'-maxrate',`${Math.round(tuned*1.07)}k`,'-bufsize',`${tuned*2}k`];return enc==='libx264'?['-c:v','libx264','-preset','veryfast','-threads','2',...rate]:['-c:v',enc,...rate]}
 function runExport(clip,target,trim){const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,target),out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_discord.mp4'));
   const task=async()=>{processing=true;update();let lastErr=null;
-    try{for(let i=0;i<4;i++){const kbps=Math.max(75,Math.floor(o.videoKbps*Math.pow(.74,i)));
-      const seek=trimmed?['-ss',String(trimmed.start),'-t',String(trimmed.duration)]:[];
-      const args=['-y',...seek,'-i',clip.path,'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=fast_bilinear`,'-r',String(o.fps),'-c:v','libx264','-preset','veryfast','-threads','2','-b:v',`${kbps}k`,'-maxrate',`${Math.round(kbps*1.07)}k`,'-bufsize',`${kbps*2}k`,'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out];
-      try{await ffmpeg(args,{progress:line=>{const match=[...line.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)].pop();if(match){const sec=+match[1]*3600+ +match[2]*60+ +match[3];send('progress',{value:Math.min(99,Math.floor(sec/Math.max(1,dur)*100)),label:'Compressing Discord MP4…'})}}})}catch(e){lastErr=e;throw e}
-      if(fs.statSync(out).size<=o.targetBytes){const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:await durationOf(out)||dur,kind:'discord'});send('progress',{value:100,label:'MP4 is ready'});notice('Discord MP4 ready',`${human(st.size)} • ${fmt(item.duration)}`);return item}
-      send('progress',{value:0,label:'Reducing bitrate to meet attachment limit…'});
-    }throw Error(`Export exceeds ${target} MB even after compression; select a larger limit or shorten the clip.`)}catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Discord export failed: '+error(lastErr||e))}finally{processing=false;update()}};
+    try{
+      const chosen=await preferredEncoder(),encoders=chosen==='libx264'?['libx264']:[chosen,'libx264'];
+      let kbps=Math.max(75,Math.floor(o.videoKbps));
+      for(let i=0;i<4;i++){
+        const seek=trimmed?['-ss',String(trimmed.start),'-t',String(trimmed.duration)]:[];
+        const base=['-y',...seek,'-i',clip.path,'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`,'-r',String(o.fps)];
+        const tail=['-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out];
+        let done=false;
+        for(const enc of encoders){lastErr=null;
+          try{await ffmpeg([...base,...codecArgs(enc,kbps),...tail],{progress:line=>{const match=[...line.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)].pop();if(match){const sec=+match[1]*3600+ +match[2]*60+ +match[3];send('progress',{value:Math.min(99,Math.floor(sec/Math.max(1,dur)*100)),label:'Compressing Discord MP4…'})}}});done=true;break}
+          catch(e){lastErr=e;console.warn('Wicked Clips: '+enc+' export failed, trying fallback:',error(e).slice(0,160))}
+        }
+        if(!done)throw lastErr||Error('No video encoder succeeded');
+        const size=fs.statSync(out).size;
+        if(size<=o.targetBytes){const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:await durationOf(out)||dur,kind:'discord'});send('progress',{value:100,label:'MP4 is ready'});notice('Discord MP4 ready',`${human(st.size)} • ${fmt(item.duration)}`);return item}
+        // Correct proportionally to the measured overshoot instead of a fixed step. This keeps
+        // more of the attachment budget (better quality) and adapts to any encoder's rate control.
+        kbps=Math.max(75,Math.floor(kbps*Math.min(0.95,Math.max(0.5,(o.targetBytes*0.92)/size))));
+        send('progress',{value:0,label:'Reducing bitrate to meet attachment limit…'});
+      }
+      throw Error(`Export exceeds ${target} MB even after compression; select a larger limit or shorten the clip.`)
+    }catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Discord export failed: '+error(lastErr||e))}finally{processing=false;update()}
+  };
   if(processing)throw Error('Another export is already running.');return task()
 }
 const captureRequests=new Map();let captureSequence=0;

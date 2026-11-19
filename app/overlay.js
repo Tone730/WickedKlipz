@@ -12,7 +12,7 @@ function render(s){if(!s?.settings)return;state=s;const ready=!!s.recording;
   $('liveStatus').classList.toggle('on',ready);$('liveText').textContent=ready?'INSTANT REPLAY • RECORDING':'REPLAY BUFFER • STANDBY';
   $('duration').textContent=fmt(s.settings.duration);$('currentGame').textContent=s.liveSource||s.settings.captureSourceName||'Full Desktop';$('captureQuality').textContent=`${s.settings.resolution} ${s.settings.fps}FPS`;
   $('save').disabled=!ready;$('toggle').textContent=ready?'■  PAUSE REPLAY BUFFER':'▶  START REPLAY BUFFER';
-  $('memoryUsage').textContent=Number.isFinite(s.memoryMB)?`${s.memoryMB} MB Electron · v0.8`:'V1.0';
+  $('memoryUsage').textContent=Number.isFinite(s.memoryMB)?`${s.memoryMB} MB Electron · v1.0`:'V1.0';
   $('clipKey').textContent=keyLabel(s.settings.clipHotkey);$('panelKey').textContent=keyLabel(s.settings.overlayHotkey);
   for(const b of $('lengths').querySelectorAll('button'))b.classList.toggle('active',Number(b.dataset.s)===s.settings.duration);
   if(!configDirty)syncConfig(s.settings);

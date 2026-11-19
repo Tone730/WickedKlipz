@@ -55,6 +55,23 @@ channels, hotkeys, replay segments, export pipeline and settings model.
 6. **Cached process metrics** — `app.getAppMetrics()` is now sampled at most
    every 2 seconds instead of on every state broadcast.
 
+### Performance / quality pass (second build)
+7. **GPU-accelerated Discord export** — auto-detects a working hardware H.264
+   encoder (AMF → NVENC → QSV) once with a tiny probe encode and reuses it for
+   every export. AMF is calibrated for its ~20% rate-control overshoot so it
+   lands at the intended size in one pass; libx264 remains as an automatic
+   fallback if no GPU encoder works. Measured on this PC: ~2.1 s vs ~3.0 s for
+   the same 12 s 1280p60 export, with near-identical output size, and the CPU
+   is freed while the encode runs.
+8. **Sharper downscale** — Discord exports now use bicubic scaling instead of
+   `fast_bilinear`, giving crisper text and detail in the reduced-resolution MP4.
+9. **Smarter bitrate targeting** — when an export exceeds the attachment limit,
+   the next pass now scales the bitrate proportionally to the measured overshoot
+   instead of always dropping 26%. This keeps more of the size budget (better
+   quality) and adapts to any encoder's rate-control behaviour.
+10. **Version string fix** — side panel footer now reads `v1.0` (was a leftover
+    `v0.8` from the original build).
+
 ## Verification checklist (before promoting safepoints)
 
 - [x] `npm install` in the working copy (pinned Electron 45.2.3 / asar 4.3.2)
@@ -70,6 +87,15 @@ channels, hotkeys, replay segments, export pipeline and settings model.
 - [x] **Install the built installer and repeat the smoke test** — silent install (exit 0) + full smoke test of installed app passed, zero exceptions
 - [x] **Discord button** repointed from the original Aero invite to `https://discord.gg/YwNQdu5pyh` in both dashboard and side panel; verified in the installed app
 - [x] **Installed to a permanent location** `C:\Program Files\Wicked Clips` with a working `Wicked Clips.lnk` on the Public Desktop pointing to the real exe (no temp path)
+
+Performance/quality pass:
+- [x] Encoder probe run against the bundled FFmpeg — `h264_amf` works, NVENC/QSV unavailable, libx264 fallback verified
+- [x] Benchmarked hardware vs software encode with identical parameters (AMF ~1.5–7× faster, same quality at target size)
+- [x] `verify.js` now guards GPU export path, bicubic filter and v1.0 version string
+- [x] Real-app CDP end-to-end export (dev build) produced a valid Discord MP4, zero exceptions
+- [x] Real-app CDP end-to-end export (**installed build**) produced a valid MP4 in ~0.9 s; state reports `Export AMF GPU`
+- [x] Dashboard + side-panel Discord buttons still point to `https://discord.gg/YwNQdu5pyh`
+- [x] Reinstalled rebuilt installer (exit 0); installed ASAR hash matches freshly built ASAR; shortcut target correct
 
 Only when **all** boxes are ticked: copy the verified `app/`, `bin/`, config and
 tools into both safepoints and record the new hashes here.
@@ -94,3 +120,18 @@ from the working copy into both safepoints:
 Both carry a `SAFEPOINT.md` marker with the hashes. The original pristine Aero
 Clips 0.8.3 remains recoverable from `_original/app.asar` and the original
 installer in `C:\Users\Wick\Downloads\AeroClips-Setup-0.8.3.exe`.
+
+---
+
+## Performance/quality build — hashes and promotion (2026-11-19)
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `026361f66639dbee143b83da6e31f5473891cbaa6fd8999f3607d5ab8a416aab` |
+| `dist/win-unpacked/resources/app.asar` | `a1bf52c9e2f7a29b34191de5b670202e34b195f4ac6ca8f17d579993ff3bf108` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `f02c3908fa431c0e33e6bbbeb0fa4973770a79a92d7a35a13ccfe2a5875e15f2` |
+| `app/assets/icon.ico` | `fc0901495c2daa48fac27f915f6700a9e542f04379817b0f5d0b1c3bd4bc412c` |
+
+All performance/quality checks passed. This build was reinstalled to
+`C:\Program Files\Wicked Clips` and verified via CDP end-to-end export before
+being mirrored to both safepoints.

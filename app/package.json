@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "Wicked Clips — standalone Windows recording and replay, auto-start instant replay, fully independent side panel and Discord MP4 export",
+  "author": "Wicked Development",
   "main": "main.js",
   "dependencies": {
     "electron-updater": "^6.8.11",

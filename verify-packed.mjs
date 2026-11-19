@@ -1,0 +1,13 @@
+import { listPackage, extractFile } from '@electron/asar';
+import fs from 'node:fs';
+const p = 'C:/Users/Wick/WickedClips/dist/win-unpacked/resources/app.asar';
+const files = listPackage(p);
+console.log('files:', files.length);
+const pkg = JSON.parse(extractFile(p, 'package.json').toString());
+console.log('name:', pkg.name, 'version:', pkg.version, 'author:', pkg.author);
+const main = extractFile(p, 'main.js').toString();
+console.log('main has aero:', /aero/i.test(main), 'has wicked:', /wicked/i.test(main));
+const html = extractFile(p, 'index.html').toString();
+console.log('html W emblem:', /logo-emblem">W</.test(html), 'html aero:', /aero/i.test(html));
+const updYml = fs.readFileSync('C:/Users/Wick/WickedClips/dist/win-unpacked/resources/app-update.yml', 'utf8');
+console.log('update feed:', updYml.trim().split(/\r?\n/).find(l => l.includes('url:'))?.trim());

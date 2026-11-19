@@ -11,8 +11,8 @@ files:
   - "**/*"
   - "!**/*.md"
 
-asar:
-  unpack: "**/node_modules/ffmpeg-static/**/*"
+asarUnpack:
+  - "**/node_modules/ffmpeg-static/**/*"
 
 extraResources:
   - from: bin
@@ -23,6 +23,7 @@ extraResources:
 win:
   target:
     - nsis
+  icon: app/assets/icon.ico
 
 nsis:
   oneClick: false

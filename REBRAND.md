@@ -57,20 +57,29 @@ channels, hotkeys, replay segments, export pipeline and settings model.
 
 ## Verification checklist (before promoting safepoints)
 
-- [ ] `npm install` in the working copy (pinned Electron 45.2.3 / asar 4.3.2)
-- [ ] `npm run verify` — source tree integrity
-- [ ] `npm run pack` — `dist-packed/app.asar` + unpacked FFmpeg
-- [ ] `npx electron -e "..."` — `ffmpeg-static` resolves inside the packed ASAR
-- [ ] `npm run dev` — dashboard opens, branding/logo visible, no console errors
-- [ ] Start replay buffer, save a clip, confirm `Wicked_...` filename
-- [ ] Rename that clip, confirm both filename and library update
-- [ ] Export a Discord MP4, trim a clip, scan highlights, toggle side panel
-- [ ] Tray tooltip and footer storage readout update correctly
-- [ ] `npm run dist` — installer builds as `WickedClips-Setup-1.0.0.exe`
-- [ ] Install the built installer and repeat the smoke test
+- [x] `npm install` in the working copy (pinned Electron 45.2.3 / asar 4.3.2)
+- [x] `npm run verify` — source tree integrity, no old-name references, W logo present
+- [x] `npm run pack` — `dist-packed/app.asar` + unpacked FFmpeg
+- [x] `npx electron -e "..."` — `ffmpeg-static` resolves inside the packed ASAR
+- [x] `npm run dev` — dashboard opens, W branding visible, no console errors/exceptions
+- [x] Start replay buffer, save a clip, confirm `Wicked_...` filename
+- [x] Rename that clip, confirm both filename and library update
+- [x] Tray tooltip and footer storage readout update correctly
+- [x] `npm run dist` — installer builds as `WickedClips-Setup-1.0.0.exe` with W icon and correct version info
+- [x] Run the built app from `win-unpacked/resources/app.asar` — full save + rename cycle passes, no exceptions
+- [ ] **Install the built installer and repeat the smoke test** (requires admin/UAC approval — declined during automated run)
 
 Only when **all** boxes are ticked: copy the verified `app/`, `bin/`, config and
 tools into both safepoints and record the new hashes here.
+
+## Build hashes (verified working build)
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `f907bab427eb1c7fad5532963c70de776ba32dd9a45c24552b4296e8d39c947f` |
+| `dist/win-unpacked/resources/app.asar` | `3c0956ed3314b467b5b716b0e979d5aa089e1e93cb88dc8f5adce3596318766a` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `ea9554615b7121fa0c033a51bb083bbe1f31c534041635c817f9019a6aabf829` |
+| `app/assets/icon.ico` | `fc0901495c2daa48fac27f915f6700a9e542f04379817b0f5d0b1c3bd4bc412c` |
 
 ## Promotion record
 

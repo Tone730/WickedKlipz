@@ -679,7 +679,7 @@ host as well.
 - `tools/smoke.js`: runtime regression check calls minimize, asserts the
   dashboard target and app process are still alive, then restores the window.
 
-Commit: `<COMMIT_HASH>`
+Commit: `e273fda`
 
 ### Verification
 

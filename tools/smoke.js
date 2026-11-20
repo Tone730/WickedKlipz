@@ -203,6 +203,25 @@ async function waitForPng(before, timeoutMs = 15000) {
     const settled = await waitForLibrary(3);
     if (!settled) fail('Retention did not settle the seeded library to 3 clips');
     if (!await waitForDashboard()) fail('Dashboard DOM did not become ready');
+
+    // Minimize must keep the dashboard renderer and the tray-hosted app alive.
+    // The old handler destroyed the window on every minimize event and, because
+    // window-all-closed did not prevent Electron's default quit, exited the app.
+    const minimizeCheck = (async () => {
+      const minimized = await ev(`window.wicked.window('minimize').then(()=>'ok').catch(e=>'ERR:'+e.message)`);
+      if (minimized !== 'ok') return `minimize request failed: ${minimized}`;
+      await sleep(800);
+      const afterMinimize = await debugTargets(port);
+      if (!afterMinimize.some(t => /index\.html/.test(t.url))) return 'minimize destroyed the dashboard window';
+      if (app.exitCode !== null) return 'minimize quit the app';
+      const restoreResult = await ev(`window.wicked.window('show').then(()=>'ok').catch(e=>'ERR:'+e.message)`);
+      if (restoreResult !== 'ok') return `restore after minimize failed: ${restoreResult}`;
+      return 'ok';
+    })();
+    const minResult = await Promise.race([minimizeCheck, sleep(12000).then(() => 'ERR:minimize check timed out')]);
+    if (minResult !== 'ok') fail(minResult);
+    log('minimize: dashboard and app stayed alive');
+
     const seedNames = settled.map(c => c.name);
     log(`retention startup: kept ${seedNames.join(', ')}`);
     if (seedNames.includes('seed_0.mkv')) fail('Oldest seeded clip was not pruned at startup');

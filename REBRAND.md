@@ -660,3 +660,46 @@ Commit: `f382830`
 | `dist/win-unpacked/resources/app.asar` | `9970c82bf43fda27c90c6f5a51247b9c3999ca4d8ce047ee8431236c9ca92008` |
 | `dist-packed/app.asar` (hot-swap ASAR) | `822b1f0c94260d7c95351a8b7abdb5c29dee8b0c30c0cadd7816e2f74b65db65` |
 
+## Minimize keeps the app alive
+
+Fixed a regression where pressing the custom minimize button appeared to close
+the app. The old handler intercepted the Electron `minimize` event, prevented a
+normal minimize and destroyed the dashboard window; because the last window was
+gone and `window-all-closed` had no `preventDefault`, Electron quit the tray
+host as well.
+
+- `app/main.js`: removed the custom `minimize` handler so `—` is a real Windows
+  minimize and preserves the dashboard renderer. `window-all-closed` now calls
+  `e.preventDefault()` unless the tray **Quit** item set `shouldQuit`, so hiding
+  to tray or closing a window never exits the app unintentionally.
+- `app/index.html`: the `—` button tooltip is now **Minimize**; `×` remains
+  **Hide to tray**.
+- `tools/verify.js`: static guard rejects any restored `win.on('minimize')`
+  handler and requires the guarded `window-all-closed` path.
+- `tools/smoke.js`: runtime regression check calls minimize, asserts the
+  dashboard target and app process are still alive, then restores the window.
+
+Commit: `<COMMIT_HASH>`
+
+### Verification
+
+- `node --check` clean on all app and tool sources.
+- `npm run verify`: all guards OK, including the new minimize guard.
+- `npm run pack` / `npm run dist`: OK.
+- Packaged build `npm run smoke`: **SMOKE PASS**, including the new minimize
+  check plus full H.264 capture/decode, clipboard, retention, trash/restore
+  metadata, mic test, one buffer session after reconfigures, full-screen and
+  region PNG screenshots, and 0 app/renderer/console errors.
+- Elevated silent NSIS reinstall (exit 0); installed ASAR byte-identical to
+  built ASAR.
+- Installed build `npm run smoke`: **SMOKE PASS** with the same minimize,
+  capture, screenshot and stability coverage.
+- Desktop shortcut still targets `C:\Program Files\Wicked Clips\Wicked Clips.exe`;
+  no Wicked/ffmpeg processes remained after the final checks.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `AF520E93E54C8F742B12C8423D724D97363DA953DC083BB391BE35B3C6DE51FD` |
+| `dist/win-unpacked/resources/app.asar` | `9E3C74C6EB65FB2A7B6D6FF474FCEFB95BADC8F10B94A5D293E54972C741707A` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `F096AB89AD6FD51005A11CB6F5BA351B5E6B2E423FC12CDBA107A2E7378386F9` |
+

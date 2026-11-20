@@ -75,11 +75,11 @@ function notice(title,body='',onScreen=true){
 function makeWindow(){
   win=new BrowserWindow({width:1480,height:920,minWidth:1050,minHeight:710,show:false,frame:false,backgroundColor:'#0c0b10',icon:icon(),title:'Wicked Clips',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false}});
   win.loadFile('index.html');win.once('ready-to-show',()=>{if(!process.argv.includes('--hidden'))win.show()});
-  // Important: destroying the heavy dashboard releases video decoders and renderer memory.
-  // Capture runs in its own hidden renderer and continues in the Windows tray.
+  // Destroying the heavy dashboard on close/hide releases video decoders and renderer
+  // memory. Capture runs in its own hidden renderer and continues in the Windows tray.
+  // A real minimize must NOT destroy the window: the app stays in the taskbar.
   const discard=()=>{const old=win;if(old&&old===win&&!old.isDestroyed()){win=null;old.destroy()}};
   win.on('close',e=>{if(!shouldQuit){e.preventDefault();discard()}});
-  win.on('minimize',e=>{e.preventDefault();discard()});
   win.webContents.on('did-finish-load',()=>{update();send('library',listClips())});
 }
 // Rate-limit automatic recovery so a genuinely broken build cannot spin in a
@@ -628,7 +628,10 @@ app.whenReady().then(()=>{
   });
   makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>{enforceRetention().catch(()=>{})},5*60*1000).unref();setImmediate(()=>{enforceRetention().catch(()=>{})});setInterval(()=>send('health',captureHealth),1000).unref();app.on('activate',()=>openWindow());startUpdates();
 }).catch(e=>{dialog.showErrorBox('Wicked Clips',error(e));app.quit()});
-app.on('before-quit',()=>{shouldQuit=true;if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{}}});app.on('will-quit',()=>globalShortcut.unregisterAll());app.on('window-all-closed',()=>{});
+app.on('before-quit',()=>{shouldQuit=true;if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{}}});app.on('will-quit',()=>globalShortcut.unregisterAll());
+// Hiding to tray closes the last window but must not quit the app. Tray Quit sets
+// shouldQuit first, so an explicit quit still proceeds normally.
+app.on('window-all-closed',e=>{if(!shouldQuit)e.preventDefault()});
 function outputDevices(){return new Promise(resolve=>{
   if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture needs the WickedAudio helper included in a Windows build.'});return}
   const proc=spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']});let data='',err='';const timeout=setTimeout(()=>{proc.kill();resolve({available:false,devices:[],note:'Audio device lookup timed out.'})},5000);

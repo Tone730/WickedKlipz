@@ -174,6 +174,13 @@ for (const [label, ok] of [['Screenshot frozen frame', frozenFrame], ['Screensho
   if (!ok) process.exitCode = 1;
 }
 
+// Minimize must stay a real window minimize. The old handler destroyed the
+// dashboard on minimize and window-all-closed lacked preventDefault, so the
+// tray-hosted app quit with it. Hide-to-tray still destroys intentionally.
+const minimizeBehavior = !/win\.on\('minimize'/.test(mainSrc) && /app\.on\('window-all-closed',e=>\{if\(!shouldQuit\)e\.preventDefault\(\)\}\)/.test(mainSrc) && /id="minimize"[^>]*title="Minimize"/.test(indexSrc);
+console.log('Minimize keeps app    :', minimizeBehavior ? 'OK' : 'FAIL');
+if (!minimizeBehavior) process.exitCode = 1;
+
 const indexHtml = indexSrc;
 const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');

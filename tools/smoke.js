@@ -119,6 +119,16 @@ async function waitForFile(before, timeoutMs = 30000) {
       }
       return null;
     };
+    // The main-process library can settle before the renderer has finished its first
+    // paint. Poll for a known dashboard element so DOM assertions never race startup.
+    const waitForDashboard = async (timeoutMs = 10000) => {
+      const t0 = Date.now();
+      while (Date.now() - t0 < timeoutMs) {
+        try { if (await ev("!!document.getElementById('updateBtn')")) return true; } catch {}
+        await sleep(200);
+      }
+      return false;
+    };
     await call('Runtime.enable');
 
     const diag = JSON.parse(await ev('window.wicked.diagnostics().then(d=>JSON.stringify(d))'));
@@ -126,6 +136,7 @@ async function waitForFile(before, timeoutMs = 30000) {
     if (!diag.packaged) fail('Expected the packaged build');
     const settled = await waitForLibrary(3);
     if (!settled) fail('Retention did not settle the seeded library to 3 clips');
+    if (!await waitForDashboard()) fail('Dashboard DOM did not become ready');
     const seedNames = settled.map(c => c.name);
     log(`retention startup: kept ${seedNames.join(', ')}`);
     if (seedNames.includes('seed_0.mkv')) fail('Oldest seeded clip was not pruned at startup');
@@ -134,7 +145,7 @@ async function waitForFile(before, timeoutMs = 30000) {
     const upd = JSON.parse(await ev('window.wicked.updateStatus().then(s=>JSON.stringify(s))'));
     log(`updater: state=${upd.state}`);
     if (!['dev', 'unconfigured'].includes(upd.state)) fail(`Auto-update should be off, got ${upd.state}`);
-    const btnDisabled = await ev("document.getElementById('updateBtn').disabled");
+    const btnDisabled = await ev("document.getElementById('updateBtn')?.disabled ?? null");
     if (btnDisabled !== true) fail('CHECK UPDATES button is not disabled while updates are off');
 
     // New-feature UI guards: retention selector, honest preset label, Discord invite.

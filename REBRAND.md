@@ -438,3 +438,45 @@ installed builds, then mirrored to both safepoints at the commit below:
 
 - `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A
 - `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B
+
+## Library usability pass (commit f6af586 + smoke-harness hardening)
+
+Every prior feature and fix is retained. This pass adds:
+
+- **Clip search + sort** in the Clip Library: free-text name filter and five sort
+  modes (newest, oldest, largest, longest, name A-Z). A shown/total counter
+  appears whenever a filter is active.
+- **Select-all / batch scoped to the visible set**, so filtering no longer hides
+  which clips a batch action will touch.
+- **Favorite hygiene**: stale favorites (deleted or pruned clips) are removed
+  from local storage automatically, and each favorite card now has a direct
+  unfavorite control.
+- **Retention visibility**: the capture status HUD and Diagnostics panel now
+  show the active "keep newest N" cap (or Unlimited).
+- **Smoke harness hardening**: the runtime smoke test now waits for the
+  dashboard DOM before asserting on it, removing a startup race that could
+  produce a false `CHECK UPDATES button is not disabled` failure.
+
+### Verification
+
+- `node --check` on all 11 app sources plus `tools/smoke.js`; `npm run verify`
+  all guards OK, including four new guards (Library search/sort, Favorite
+  hygiene, Batch select visible, Retention visibility).
+- `npm run pack` and `npm run dist` succeeded (Electron 45.2.3, electron-builder
+  26.18.0, ASAR integrity resource updated).
+- Packaged build: 3/3 `SMOKE PASS`, including a full 1920x1080 capture and
+  H.264 MKV decode with 0 dropped frames / restarts / errors.
+- Elevated NSIS reinstall (exit 0); installed ASAR matches the built ASAR.
+  Installed build: 8/8 `SMOKE PASS` after the harness fix, plus one final
+  uncontended `SMOKE PASS`.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `5e3801edc494988955f6acdbae73c38626c6e0cee7c920ece022d0fccf612eec` |
+| `dist/win-unpacked/resources/app.asar` | `bc58e5b0ad584f5eb61b95070031f4b98019d88bf370fa5301e56c23ce717d4c` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `cc5388dd38dccb3166378c6b7ecd38fe5843a0614ea7233666345f1adba971d5` |
+
+All QA checks passed. This build was reinstalled to
+`C:\Program Files\Wicked Clips` and verified end-to-end, then mirrored to both
+safepoints (`C:\Users\Wick\AeroClips-RE` and
+`C:\Users\Wick\WickedClips-SAFEPOINT`).

@@ -188,6 +188,26 @@ async function waitForFile(before, timeoutMs = 30000) {
     if (h.dropped > 0) fail(`Dropped frames: ${h.dropped}`);
 
     const before = new Set(fs.readdirSync(clipsDir));
+    // A headless/RDP desktop can be almost static, so MediaRecorder sometimes needs
+    // longer than the 8s health warm-up to emit two non-trivial rolling segments.
+    const bufferRootWait = path.join(userData, 'buffer');
+    const waitForSegments = async (timeoutMs = 25000) => {
+      const t0 = Date.now();
+      while (Date.now() - t0 < timeoutMs) {
+        const dirs = fs.existsSync(bufferRootWait) ? fs.readdirSync(bufferRootWait).filter(n => /^session_/.test(n)) : [];
+        let good = 0;
+        for (const d of dirs) {
+          const p = path.join(bufferRootWait, d);
+          try { good += fs.readdirSync(p).filter(n => /^seg_\d{9}\.mkv$/.test(n)).filter(n => fs.statSync(path.join(p, n)).size > 1000).length; } catch {}
+        }
+        if (good >= 2) return good;
+        await sleep(500);
+      }
+      return 0;
+    };
+    const segsReady = await waitForSegments();
+    log(`rolling segments ready: ${segsReady}`);
+    if (!segsReady) fail('No complete rolling-buffer segments were produced (static desktop?)');
     const save = await ev('window.wicked.save().then(()=>"ok").catch(e=>"ERR:"+e.message)');
     if (save !== 'ok') fail(`Save failed: ${save}`);
     const clip = await waitForFile(before);
@@ -201,17 +221,25 @@ async function waitForFile(before, timeoutMs = 30000) {
     if (keptNames.includes('seed_1.mkv')) fail('Retention did not evict the next-oldest clip after save');
     log(`retention after save: kept ${keptNames.length}, newest=${path.basename(clip)}`);
 
-    // Recently Deleted + Restore: move a seeded clip to the bin, confirm both views
-    // change, then restore it. No file should be lost by the round trip.
+    // Recently Deleted + Restore: trash the real saved clip (which has a real duration
+    // and kind), add a marker first, then assert the metadata survives the round trip.
     const trashRoundTrip = await ev(`(async()=>{
-      const list=await window.wicked.clips();const victim=list.find(c=>/^seed_/.test(c.name));
-      if(!victim)return 'ERR:no seeded clip';
+      const list=await window.wicked.clips();const victim=list.find(c=>/^Wicked_/.test(c.name));
+      if(!victim)return 'ERR:no real clip';
+      const marks=await window.wicked.bookmarkClip(victim.id,1.5);
+      if(!marks||!marks.length)return 'ERR:marker not added';
       const before=list.length;await window.wicked.trashClip(victim.id);
       const during=(await window.wicked.clips()).length;const bin=(await window.wicked.trashList()).length;
       if(during!==before-1||bin!==1)return 'ERR:trash counts '+before+'/'+during+'/'+bin;
       await window.wicked.trashRestore(victim.id);
       const after=(await window.wicked.clips()).length;const empty=(await window.wicked.trashList()).length;
-      return after===before&&empty===0?'OK':'ERR:restore counts '+after+'/'+empty;
+      if(after!==before||empty!==0)return 'ERR:restore counts '+after+'/'+empty;
+      const back=(await window.wicked.clips()).find(c=>c.id===victim.id);
+      if(!back)return 'ERR:id not preserved';
+      if(Math.abs((+back.duration||0)-(+victim.duration||0))>0.5)return 'ERR:duration lost '+victim.duration+'->'+back.duration;
+      if(!back.kind||back.kind!==victim.kind)return 'ERR:kind lost '+victim.kind+'->'+back.kind;
+      if(!back.markers||back.markers.length!==marks.length)return 'ERR:markers lost '+(back.markers||[]).length+'/'+marks.length;
+      return 'OK';
     })()`);
     log(`recently deleted: ${trashRoundTrip}`);
     if (trashRoundTrip !== 'OK') fail(trashRoundTrip);
@@ -245,6 +273,21 @@ async function waitForFile(before, timeoutMs = 30000) {
     if (decode.code !== 0 || decode.out.trim()) fail(`Clip does not decode cleanly: ${decode.out.slice(0, 300)}`);
     if (!/h264/i.test(video)) fail('Clip is not H.264');
 
+    // Reconfiguring quality while the buffer runs used to strand a whole session_N
+    // folder of segments per change. Cycle presets and confirm the buffer root does
+    // not accumulate abandoned sessions.
+    const bufferRoot = path.join(userData, 'buffer');
+    const sessionDirs = () => fs.existsSync(bufferRoot) ? fs.readdirSync(bufferRoot).filter(n => /^session_/.test(n)) : [];
+    for (const q of ['efficient', 'high', 'balanced']) {
+      const r = await ev(`window.wicked.reconfigure({quality:'${q}'}).then(()=>"ok").catch(e=>"ERR:"+e.message)`);
+      if (r !== 'ok') fail(`Reconfigure to ${q} failed: ${r}`);
+      await sleep(1200);
+    }
+    await sleep(2500);
+    const sessions = sessionDirs();
+    log(`buffer sessions after 3 reconfigures: ${sessions.length}`);
+    if (sessions.length > 1) fail(`Rolling-buffer session dirs leaked: ${sessions.join(', ')}`);
+
     const final = await state();
     log(`stability: restarts=${final.restartCount} crash=${JSON.stringify(final.lastCrashReason)} audioActive=${final.audioActive}`);
     if (final.restartCount > 0 || final.lastCrashReason) fail('Capture watchdog restarted or crashed');
@@ -254,7 +297,7 @@ async function waitForFile(before, timeoutMs = 30000) {
 
     // Mic test is device-dependent: accept a real reading or a clear device error,
     // but never an exception/hang in the bridge itself.
-    const mic = await ev(`window.wicked.micTest(null).then(r=>'OK:'+JSON.stringify(r)).catch(e=>'ERR:'+e.message)`);
+    const mic = await ev(`window.wicked.micTest().then(r=>'OK:'+JSON.stringify(r)).catch(e=>'ERR:'+e.message)`);
     log(`mic test: ${String(mic).slice(0, 120)}`);
     if (!/^(OK:|ERR:)/.test(String(mic))) fail('Microphone test bridge did not settle');
 

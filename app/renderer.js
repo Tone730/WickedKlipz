@@ -132,8 +132,8 @@ async function copyClipLink(){if(!selectedId)return;try{const url=await window.w
   showToast('Link copied','The local clip link is on your clipboard.')}catch(e){showToast('Copy link failed',msg(e))}}
 async function copyClipImage(){if(!selectedId)return;try{await window.wicked.copyClipImage(selectedId);showToast('Image copied','A still frame from this clip is on your clipboard.')}catch(e){showToast('Copy image failed',msg(e))}}
 async function testMic(){const btn=$('micTestBtn'),out=$('micTestResult');if(!btn||!out)return;btn.disabled=true;out.textContent='Listening for 2 seconds…';
-  try{const r=await window.wicked.micTest($('settingsAudioDevice')?.value==='default'?null:$('settingsAudioDevice').value);
-    out.textContent=r.ok?`Mic detected · peak ${Math.round(r.peak*100)}%`:`No signal (peak ${Math.round(r.peak*100)}%). Check your microphone.`;
+  try{const r=await window.wicked.micTest();
+    out.textContent=r.ok?`Default mic detected · peak ${Math.round(r.peak*100)}%`:`No signal from the default mic (peak ${Math.round(r.peak*100)}%). Check your microphone.`;
   }catch(e){out.textContent='Test failed: '+msg(e)}finally{btn.disabled=false}}
 function selectedData(){const c=clips.find(clip=>clip.id===selectedId);
   $('heroTitle').textContent=titleOf(c);$('heroSub').textContent=c?`${relative(c.created)} · ${fmt(c.duration)} · ${human(c.size)}`:'Save a replay and it will appear here for instant playback.';
@@ -219,7 +219,7 @@ $('copyImage').onclick=copyClipImage;$('copyLink').onclick=copyClipLink;
 $('emptyTrash').onclick=async()=>{try{await window.wicked.trashEmpty();showToast('Trash emptied','Those clip files were permanently removed.');await refreshTrash();await refreshStorage()}catch(e){showToast('Could not empty trash',msg(e))}};
 $('refreshStorage').onclick=refreshStorage;$('micTestBtn').onclick=testMic;
 for(const [id,action]of [['minimize','minimize'],['maximize','maximize'],['hide','hide']])$(id).onclick=()=>window.wicked.window(action);
-window.wicked.on('state',updateState);window.wicked.on('notice',x=>{if(!x.quiet)showToast(x.title,x.body)});window.wicked.on('library',x=>{clips=x;renderLibrary()});window.wicked.on('trash',x=>{trashItems=Array.isArray(x)?x:[];renderTrash()});window.wicked.on('show-tab',switchTab);
+window.wicked.on('state',updateState);window.wicked.on('notice',x=>{if(!x.quiet)showToast(x.title,x.body)});window.wicked.on('library',x=>{clips=x;renderLibrary()});window.wicked.on('trash',x=>{trashItems=Array.isArray(x)?x:[];renderTrash();refreshStorage()});window.wicked.on('show-tab',switchTab);
 window.wicked.on('progress',x=>{$('exportProgress').classList.remove('hidden');$('progressLabel').textContent=x.label;$('progressBar').style.width=(x.value||0)+'%'});
 (async()=>{try{updateState(await window.wicked.state());$('discordSize').value=String(state.settings.discordMB);$('settingsMaxClips').value=String(state.settings.maxClips??50);await refreshSources();await refreshAudioDevices();await refreshLibrary();await refreshTrash();}catch(e){showToast('Wicked Clips startup problem',msg(e))}})();
 

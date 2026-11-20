@@ -77,7 +77,10 @@ async function start(){if(recorder||stream||stopping||starting)return;starting=t
     recorderStarted=Date.now();totalBytes=0;lastBytes=0;lastBytesAt=Date.now();
     clearInterval(healthTimer);healthTimer=setInterval(collectHealth,1000);collectHealth();
     await window.wicked.ready({audioActive:activeAudio});
-  }catch(e){window.wicked.captureWarning('Could not start instant replay: '+error(e));if(created)await window.wicked.stop().catch(()=>{});if(input)input.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});stream=null;recorder=null;micStream=null;streamAudioContext=null;activeAudio=false}
+  }catch(e){window.wicked.captureWarning('Could not start instant replay: '+error(e));if(created)await window.wicked.stop().catch(()=>{});if(input)input.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});stream=null;recorder=null;micStream=null;streamAudioContext=null;activeAudio=false;
+    // start() installs the health interval before calling ready(); if ready() throws,
+    // the old code left a 1s interval running forever against a null recorder.
+    clearInterval(healthTimer);healthTimer=null;try{collectHealth()}catch{}}
  finally{starting=false}}
 let streamAudioContext=null;
 async function stop(){if(stopping)return;stopping=true;
@@ -101,11 +104,11 @@ async function chime(){let ctx=null;
   }catch(e){/* audio is a convenience; never break a save because of it */}}
 // Microphone level check runs in this already-permissioned, always-on worker. The stream and
 // AudioContext are stopped in finally, so idle cost returns to exactly zero afterwards.
-async function micTest({id,deviceId}){let input=null,ctx=null;
-  try{const opts={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
-    if(deviceId&&deviceId!=='default')opts.deviceId={exact:deviceId};
-    try{input=await navigator.mediaDevices.getUserMedia({audio:opts})}
-    catch(e){if(!opts.deviceId)throw e;delete opts.deviceId;input=await navigator.mediaDevices.getUserMedia({audio:opts})}
+async function micTest({id}={}){let input=null,ctx=null;
+  try{// Always the default input: capture uses the default mic, and the Settings dropdown
+    // lists playback endpoints, whose IDs are not valid audioinput device IDs on Windows.
+    const opts={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+    input=await navigator.mediaDevices.getUserMedia({audio:opts});
     const Ctx=window.AudioContext||window.webkitAudioContext;if(!Ctx)throw Error('Web Audio is unavailable.');
     ctx=new Ctx();await ctx.resume();const analyser=ctx.createAnalyser();analyser.fftSize=1024;
     ctx.createMediaStreamSource(input).connect(analyser);
@@ -115,4 +118,7 @@ async function micTest({id,deviceId}){let input=null,ctx=null;
   }catch(e){window.wicked.completeReconfigure({id,ok:false,error:error(e)})}
   finally{if(input)input.getTracks().forEach(t=>t.stop());if(ctx)try{await ctx.close()}catch{}}}
 window.wicked.on('capture-command',async msg=>{try{if(msg?.action==='start')await start();else if(msg?.action==='toggle')await toggle();else if(msg?.action==='reconfigure')await reconfigure(msg);else if(msg?.action==='chime')await chime();else if(msg?.action==='mic-test')await micTest(msg);else if(msg?.action==='restart'){await stop();await start()}}catch(e){window.wicked.captureWarning(error(e))}});
+// Announce readiness only now that the command listener exists; main replays anything
+// that was queued while capture.html was still loading.
+try{window.wicked.captureReady()}catch{}
 (async()=>{state=await window.wicked.state();if(state.settings.autoStart)await start()})().catch(e=>window.wicked.captureWarning(error(e)));

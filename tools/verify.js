@@ -141,6 +141,21 @@ for (const [label, ok] of [['Recently Deleted', trash], ['Storage breakdown', st
   if (!ok) process.exitCode = 1;
 }
 
+// Bug-fix pass: rolling-buffer session folders must be removed after an FFmpeg close
+// (but only once in-flight saves release them), trash/restore must keep clip metadata,
+// the worker must announce readiness and be destroyed on crash, a failed start must
+// clear its health interval, and the mic test must not treat an output ID as an input.
+const bufferCleanup = /function cleanupSessionDir/.test(mainSrc) && /fs\.promises\.rm\(dir,\{recursive:true,force:true\}\)/.test(mainSrc) && /cleanupSessionDir\(ctx\.dir\)/.test(mainSrc) && /holdSaveDir\(ctx\.dir\)/.test(mainSrc) && /releaseSaveDir\(ctx\.dir\)/.test(mainSrc);
+const trashMetadata = /duration:\+c\.duration\|\|0,kind:c\.kind/.test(mainSrc) && /markers:Array\.isArray\(c\.markers\)/.test(mainSrc) && /id:String\(entry\.id\|\|Date\.now\(\)\)/.test(mainSrc) && /markers:Array\.isArray\(entry\.markers\)/.test(mainSrc) && !/favorites\.json/.test(mainSrc);
+const workerReady = /ipcMain\.on\('capture-ready'/.test(mainSrc) && /captureReady:.*ipcRenderer\.send\('capture-ready'\)/.test(preloadSrc) && /window\.wicked\.captureReady\(\)/.test(captureSrc) && /if\(!captureReady\)\{pendingCaptureCommands\.push\(data\);return\}/.test(mainSrc);
+const workerTeardown = /const old=captureWin;captureWin=null;captureReady=false/.test(mainSrc) && /old\.destroy\(\)/.test(mainSrc) && /clearInterval\(healthTimer\);healthTimer=null;try\{collectHealth\(\)\}/.test(captureSrc);
+const micInput = !/deviceId=\{exact:deviceId\}/.test(captureSrc) && /micTest:\(\)=>call\('mic-test'\)/.test(preloadSrc) && /Test Default Mic/.test(indexSrc);
+const storageFresh = /on\('trash',x=>\{trashItems=Array\.isArray\(x\)\?x:\[\];renderTrash\(\);refreshStorage\(\)\}\)/.test(rendererSrc);
+for (const [label, ok] of [['Buffer session cleanup', bufferCleanup], ['Trash keeps metadata', trashMetadata], ['Capture worker ready gate', workerReady], ['Worker crash teardown', workerTeardown], ['Mic input test', micInput], ['Storage UI refresh', storageFresh]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
 const indexHtml = indexSrc;
 const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');

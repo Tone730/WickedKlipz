@@ -545,3 +545,65 @@ This build was mirrored to both safepoints
 (`C:\Users\Wick\AeroClips-RE` and `C:\Users\Wick\WickedClips-SAFEPOINT`) with
 byte-identical installer, ASAR and hot-swap ASAR after the commit hash was
 recorded. Both `SAFEPOINT.md` markers were rewritten with the new hashes.
+
+## Bug-fix pass (correctness + reliability)
+
+A read-only audit of the shipped working copy found eight concrete defects.
+All are fixed in this build; no features were removed and no new dependency,
+overlay, global input hook, autostart entry or idle timer was added.
+
+### Fixed
+
+1. **Rolling-buffer disk leak (High).** Every quality/source change, auto-restart
+   or encoder crash created a new `buffer\session_*` folder and never removed the
+   old one — hundreds of MB per reconfigure, invisible to Storage breakdown.
+   FFmpeg's `close` event now removes the session folder, but only after any
+   in-flight save releases its hold on those segments, so a queued save cannot
+   be truncated.
+2. **Trash → Restore destroyed clip metadata (High).** Duration, kind, created
+   date and all bookmark markers were dropped on restore, showing `0s`, disabling
+   trim and widening exports. The trash catalog now stores the full clip record
+   and restores it with the original id (so favorites stay coherent).
+3. **Mic test used an output device ID as an input constraint (Medium).** The
+   Settings dropdown lists playback endpoints; Windows input IDs are a different
+   namespace, so a specific selection silently tested the default mic. The test
+   now always checks the default input that capture actually uses, and is labelled
+   "Test Default Mic".
+4. **Early capture commands were lost (Medium).** Preset clicks, tray toggles or
+   mic tests in the first second after launch (or just after an auto-restart)
+   reached a worker with no command listener and hung until timeout. The worker
+   now announces `capture-ready`; main queues fire-and-forget commands and
+   request/response commands and replays them in order on that signal.
+5. **Crashed capture window was orphaned (Medium).** `render-process-gone`
+   rebuilt the worker without destroying the dead `BrowserWindow`, leaking one
+   per crash; after the restart limit, toggle/save wrote into a corpse. The old
+   window is now destroyed on every restart path, including the restart-limit
+   path, which also clears the ready flag and pending queue.
+6. **Failed recorder start left a 1s health interval running (Medium).** If
+   `record-ready` threw, `start()` cleared tracks but not `healthTimer`. It is now
+   cleared in the catch and the HUD is reset.
+7. **Dead favorites cleanup removed (Low).** `trash-clip` tried to edit a
+   `favorites.json` that the app never writes; favorites live in renderer
+   localStorage and are pruned there.
+8. **Stale storage panel after trash (Low).** The `trash` event now refreshes the
+   Storage breakdown as well as the bin list, so totals update immediately.
+
+Also hardened: `tools/smoke.js` now waits for two real rolling-buffer segments
+instead of assuming a static headless/RDP desktop has produced them in 8s, and
+asserts trash/restore metadata plus the absence of leaked session directories.
+
+### Verification
+
+- `node --check` on all app and tool sources: OK.
+- `npm run verify`: all guards OK, including six new bug-fix guards.
+- `npm run pack` / `npm run dist`: OK.
+- Packaged build `npm run smoke`: **SMOKE PASS** — full 1920×1080 H.264 MKV
+  capture/decode, bookmark → trash → restore metadata round trip, storage stats,
+  clipboard image/path, mic test, three reconfigures while recording leaving one
+  buffer session, 0 dropped frames, 0 restarts and 0 app/renderer/console errors.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `b50c9a4aa82fbeaddb62314ba2e6c4f2ef6ff8518bcfea9e3cdef8a3b093752b` |
+| `dist/win-unpacked/resources/app.asar` | `2f495f379ca12e01aa7686531e8d654f78658cc378bfa12c338efcd98a848141` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `00b1dd8428d6152997a37e69ddce43b3e6934eb6fe2d5ea569c9cfa4aa7d0ce3` |

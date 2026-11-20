@@ -541,5 +541,7 @@ Technical notes:
 | `dist/win-unpacked/resources/app.asar` | `e2e82d32c914d993905610f4395bf92103756078c52c39fb07e0ec6d890981df` |
 | `dist-packed/app.asar` (hot-swap ASAR) | `9bf0358ab63cf69714424837f7cfde7221c8eddc6aa87b5d5449767315e219af` |
 
-Pending: mirror this build into both safepoints after the commit hash is
-recorded below.
+This build was mirrored to both safepoints
+(`C:\Users\Wick\AeroClips-RE` and `C:\Users\Wick\WickedClips-SAFEPOINT`) with
+byte-identical installer, ASAR and hot-swap ASAR after the commit hash was
+recorded. Both `SAFEPOINT.md` markers were rewritten with the new hashes.

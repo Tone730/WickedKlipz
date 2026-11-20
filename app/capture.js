@@ -20,14 +20,21 @@ async function acquire(s,useNativeAudio){
   const sources=await window.wicked.sources();
   const src=sources.find(x=>x.id===s.captureSourceId)||sources.find(x=>x.name===s.captureSourceName)||sources.find(x=>x.kind===s.captureMode)||sources.find(x=>x.kind==='desktop');
   if(!src)throw Error('No screen or game capture source was detected.');
-  const constraints={mandatory:{chromeMediaSource:'desktop',chromeMediaSourceId:src.id,maxFrameRate:s.fps}};
+  // Chromium treats maxFrameRate as a ceiling: with only a maximum, desktop capture
+  // silently defaults to 30 fps while the track still *reports* the requested 60 in
+  // getSettings(). Asking for a matching minimum makes the source actually deliver the
+  // configured frame rate. Keep a max-only fallback for sources that reject the minimum.
+  const base={chromeMediaSource:'desktop',chromeMediaSourceId:src.id,maxFrameRate:s.fps};
+  const preferred={mandatory:{...base,minFrameRate:s.fps}};
+  const constraints={mandatory:{...base}};
   const d={'720p':[1280,720],'1080p':[1920,1080],'1440p':[2560,1440]}[s.resolution];
-  if(d){constraints.mandatory.maxWidth=d[0];constraints.mandatory.maxHeight=d[1]}
+  if(d){preferred.mandatory.maxWidth=constraints.mandatory.maxWidth=d[0];preferred.mandatory.maxHeight=constraints.mandatory.maxHeight=d[1]}
   if(src.id!==s.captureSourceId)await window.wicked.settings({captureSourceId:src.id,captureSourceName:src.name,captureMode:src.kind});
+  const request=async audio=>{try{return await navigator.mediaDevices.getUserMedia({video:preferred,audio})}catch(e){return navigator.mediaDevices.getUserMedia({video:constraints,audio})}};
   const needsLoopback=!useNativeAudio&&['both','system'].includes(s.audioMode);
-  if(needsLoopback){try{return await navigator.mediaDevices.getUserMedia({video:constraints,audio:{mandatory:{chromeMediaSource:'desktop',chromeMediaSourceId:src.id}}})}
+  if(needsLoopback){try{return await request({mandatory:{chromeMediaSource:'desktop',chromeMediaSourceId:src.id}})}
     catch(e){console.warn('Selected system audio loopback failed:',e);window.wicked.captureWarning('Default device loopback failed. Video capture will continue without game sound: '+error(e))}}
-  return navigator.mediaDevices.getUserMedia({video:constraints,audio:false});
+  return request(false);
 }
 async function start(){if(recorder||stream||stopping||starting)return;starting=true;let input=null,created=false;
  try{state=await window.wicked.state();const s=state.settings;

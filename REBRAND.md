@@ -241,3 +241,63 @@ installed builds, then mirrored to both safepoints at git HEAD `9365853`:
 - `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B
 
 Both safepoints carry an updated `SAFEPOINT.md` marker with the hashes above.
+
+## Frame-rate fix + full QA build — hashes and promotion (2026-11-20)
+
+### What changed
+
+- **Fixed real desktop capture running at ~30 fps while telemetry claimed 60.**
+  Chromium treats `maxFrameRate` as a ceiling only: with a maximum and no
+  minimum, `getUserMedia` silently delivered 30 fps from the `screen:0:0`
+  desktop source even though `track.getSettings().frameRate` reported the
+  requested 60. A direct `getUserMedia` probe confirmed it — max-only delivered
+  **38 fps**, while adding a matching `minFrameRate` delivered **~55 fps**.
+  `capture.js` now requests `{ minFrameRate, maxFrameRate }` together, with an
+  automatic max-only fallback for any source that rejects the minimum. The
+  health HUD now reflects what the source actually delivers.
+- The `30.30 fps` figure FFmpeg shows in a raw saved `.mkv` is a MediaRecorder
+  Matroska *header* quirk, not the real frame rate: the frames carry their own
+  timestamps, and the app's re-encoded MP4 export reports a correct **60 fps**.
+  No re-encode was added to the rolling-buffer path (that would raise CPU cost),
+  so capture stays stream-copy/low-overhead.
+- No other behavior changed: Matroska H.264 capture, GPU export acceleration,
+  clean-capture toast suppression, branding, Discord link and storage keys are
+  all unchanged.
+
+### Verification (full QA on the installed build, user's real settings)
+
+- Reproduced real settings exactly: `1080p`, `60 fps`, `balanced`, `system`
+  audio, `Entire screen`, notifications and toasts enabled.
+- `node --check app/capture.js`; `npm run verify` — all guards OK including
+  `Clean capture UI : OK`.
+- **45-second soak** with 3 background saves: recorder stayed active the whole
+  time, **0 restarts, 0 crashes**, `lastCrashReason` empty, audio active,
+  **0 dropped frames**, peak backlog 0.17 MB. All 3 saves succeeded with
+  growing sizes (5.4 / 18.5 / 29.3 MB).
+- All 3 saved clips decode cleanly (`decode: OK`), contain an Opus stereo audio
+  stream, and show **0 black periods**. A frame extracted from a saved clip was
+  visually confirmed to be a normal desktop with **no toast, overlay, error
+  dialog or app window** painted into it.
+- **Presets**: efficient 1280x720/30, high and balanced 1920x1080/60 all applied
+  and captured with 0 restarts (1440p is capped at the 1080p physical screen).
+- **Exports**: GPU test export via `h264_amf` OK within size limit; Discord MP4,
+  vertical 1080x1920 MP4, animated GIF, frame-accurate 2s trim, and a 2-clip
+  batch export (2/2) all produced correct, decodable files. Re-encoded MP4
+  reports **60 fps**, confirming the real capture rate.
+- **Errors**: 0 app/stderr error lines, 0 renderer exceptions; app alive at end
+  (`ALIVE: YES`).
+- Reinstalled the rebuilt installer (exit 0); installed ASAR matches the built
+  ASAR and shortcut target is unchanged.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `63683029244f3fb19ae56d1cf7a7e5f98579bf1426a3c4964ad807bd3e072f49` |
+| `dist/win-unpacked/resources/app.asar` | `5d37220edb1c98e7a6fecb0e9bcbad50b6eb359bad26b59415c8585a41694cdf` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `93c6bb9185eb1fff4f8736a5f9adfa899bc1aa602418fce37015c1e515f0de7b` |
+
+All QA checks passed. This build was reinstalled to
+`C:\Program Files\Wicked Clips` and verified end-to-end, then mirrored to both
+safepoints at the commit below:
+
+- `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A
+- `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B

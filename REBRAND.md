@@ -637,7 +637,7 @@ the selector's own UI.
   first launch could stall `/json`) and a longer dashboard readiness poll with
   diagnostics on timeout.
 
-Commit: `064034e`
+Commit: `f382830`
 
 ### Verification
 

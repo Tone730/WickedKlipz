@@ -481,7 +481,7 @@ All QA checks passed. This build was reinstalled to
 safepoints (`C:\Users\Wick\AeroClips-RE` and
 `C:\Users\Wick\WickedClips-SAFEPOINT`).
 
-## Medal-inspired usability additions (commit PENDING)
+## Medal-inspired usability additions (commit a187ef6)
 
 Every prior feature and fix is retained. This pass adds only the six low-risk
 items explicitly approved after the Medal 44.9.3 audit:

@@ -107,9 +107,21 @@ for (const [label, ok] of [['Updater off (dev)', updaterOff], ['Clip retention',
 const bookmarkRebind = /'overlayHotkey','bookmarkHotkey'/.test(mainSrc) && /'overlayHotkey','bookmarkHotkey'/.test(rendererSrc);
 const sideBookmarkInput = /\['sideBookmarkHotkey','bookmarkHotkey'\]/.test(overlaySrc);
 const sideNullPreview = /if\(!uri\|\|clipId!==id\)return;/.test(overlaySrc);
-const favoriteThumbs = /appendChild\(btn\);decorateThumbnail\(video,c\.id\)/.test(rendererSrc);
+const favoriteThumbs = /function renderFavorites[\s\S]*decorateThumbnail\(video,c\.id\)/.test(rendererSrc);
 const safeRename = /path\.resolve\(target\)!==path\.resolve\(c\.path\)/.test(mainSrc);
 for (const [label, ok] of [['Bookmark hotkey rebind', bookmarkRebind && sideBookmarkInput], ['Side preview null guard', sideNullPreview], ['Favorite thumbnails', favoriteThumbs], ['No-op rename safety', safeRename]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
+// Library usability pass: search/sort, stale-favorite hygiene with per-card unfavorite,
+// select-all scoped to the visible set, and retention cap shown in status/diagnostics.
+const librarySearch = /id="clipSearch"/.test(indexSrc) && /id="clipSort"/.test(indexSrc) && /function visibleClips/.test(rendererSrc) && /\$\('clipSearch'\)\.addEventListener\('input'/.test(rendererSrc);
+const stylesSrc = fs.readFileSync(path.join(working, 'styles.css'), 'utf8');
+const favoriteHygiene = /favorite-slot/.test(rendererSrc) && /fav-remove/.test(rendererSrc) && /\.fav-remove/.test(stylesSrc) && /function persistFavorites/.test(rendererSrc);
+const batchVisible = /for\(const c of visibleClips\(\)\)/.test(rendererSrc);
+const retentionVisible = /maxClips:Number\(settings\.maxClips\)/.test(mainSrc) && /KEEP \$\{cap\}/.test(rendererSrc) && /\['Retention',d\.maxClips/.test(rendererSrc);
+for (const [label, ok] of [['Library search/sort', librarySearch], ['Favorite hygiene', favoriteHygiene], ['Batch select visible', batchVisible], ['Retention visibility', retentionVisible]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
 }

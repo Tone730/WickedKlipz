@@ -444,7 +444,7 @@ function diagnostics(){const m=metrics();return {
   app:'Wicked Clips 1.0.0',electron:process.versions.electron,chrome:process.versions.chrome,node:process.versions.node,
   os:`${os.type()} ${os.release()} (${os.arch()})`,ffmpeg:ffmpegVersion(),encoder:exportEncoder,
   audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,
-  userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,
+  userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,
   packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length
 }}
 async function testExport(){

@@ -15,7 +15,8 @@ const listed = asar.listPackage(pristine).map(p => p.replace(/^[/\\]+/, '').repl
 const files = listed.filter(p => !p.endsWith('/'));
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
-  'index.html', 'capture.html', 'overlay.html', 'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js'];
+  'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js'];
 
 console.log('Pristine app.asar :', originalHash, `(${fs.statSync(pristine).size} bytes)`);
 console.log('Files in ASAR     :', files.length);
@@ -107,7 +108,7 @@ for (const [label, ok] of [['Updater off (dev)', updaterOff], ['Clip retention',
 const bookmarkRebind = /'overlayHotkey','bookmarkHotkey'/.test(mainSrc) && /'overlayHotkey','bookmarkHotkey'/.test(rendererSrc);
 const sideBookmarkInput = /\['sideBookmarkHotkey','bookmarkHotkey'\]/.test(overlaySrc);
 const sideNullPreview = /if\(!uri\|\|clipId!==id\)return;/.test(overlaySrc);
-const favoriteThumbs = /function renderFavorites[\s\S]*decorateThumbnail\(video,c\.id\)/.test(rendererSrc);
+const favoriteThumbs = /function renderFavorites[\s\S]*decorateThumbnail\(media,c\.id\)/.test(rendererSrc) && /isStill\(c\)\?document\.createElement\('img'\):document\.createElement\('video'\)/.test(rendererSrc);
 const safeRename = /path\.resolve\(target\)!==path\.resolve\(c\.path\)/.test(mainSrc);
 for (const [label, ok] of [['Bookmark hotkey rebind', bookmarkRebind && sideBookmarkInput], ['Side preview null guard', sideNullPreview], ['Favorite thumbnails', favoriteThumbs], ['No-op rename safety', safeRename]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
@@ -152,6 +153,23 @@ const workerTeardown = /const old=captureWin;captureWin=null;captureReady=false/
 const micInput = !/deviceId=\{exact:deviceId\}/.test(captureSrc) && /micTest:\(\)=>call\('mic-test'\)/.test(preloadSrc) && /Test Default Mic/.test(indexSrc);
 const storageFresh = /on\('trash',x=>\{trashItems=Array\.isArray\(x\)\?x:\[\];renderTrash\(\);refreshStorage\(\)\}\)/.test(rendererSrc);
 for (const [label, ok] of [['Buffer session cleanup', bufferCleanup], ['Trash keeps metadata', trashMetadata], ['Capture worker ready gate', workerReady], ['Worker crash teardown', workerTeardown], ['Mic input test', micInput], ['Storage UI refresh', storageFresh]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
+// Screenshot v1: one frozen desktop frame, a frameless selector, PNG save + clipboard,
+// and a 'still' library entry. No global hotkey or raw input hook may be introduced.
+const shotHtml = fs.readFileSync(path.join(working, 'screenshot.html'), 'utf8');
+const shotJs = fs.readFileSync(path.join(working, 'screenshot.js'), 'utf8');
+const shotCss = fs.readFileSync(path.join(working, 'screenshot.css'), 'utf8');
+const frozenFrame = /async function captureScreenshotFrame/.test(mainSrc) && /desktopCapturer\.getSources\(\{types:\['screen'\],thumbnailSize:size\}\)/.test(mainSrc) && /function openScreenshot/.test(mainSrc);
+const selectorSafety = /setContentProtection\(true\)/.test(mainSrc) && /setAlwaysOnTop\(true,'screen-saver'\)/.test(mainSrc) && /function closeScreenshot/.test(mainSrc) && /current\.on\('blur'/.test(mainSrc);
+const shotCommit = /async function commitScreenshot/.test(mainSrc) && /kind:'still'/.test(mainSrc) && /writeClipboardPng\(png\)/.test(mainSrc) && /ipcMain\.handle\('screenshot-commit'/.test(mainSrc) && /ipcMain\.handle\('screenshot-frame'/.test(mainSrc);
+const shotBridge = /screenshot:\(\)=>call\('screenshot'\)/.test(preloadSrc) && /screenshotFrame:\(\)=>call\('screenshot-frame'\)/.test(preloadSrc) && /screenshotReady:/.test(preloadSrc) && /cancelScreenshot:/.test(preloadSrc) && /commitScreenshot:/.test(preloadSrc);
+const shotUi = /id="screenshotBtn"/.test(indexSrc) && /\$\('screenshotBtn'\)\.onclick/.test(rendererSrc) && /label:'Take Screenshot'/.test(mainSrc) && /id="homeStill"/.test(indexSrc) && /isStill\(c\)/.test(overlaySrc);
+const shotWindow = /default-src 'self'; img-src 'self' data:/.test(shotHtml) && /script src="screenshot\.js"/.test(shotHtml) && /window\.wicked\.screenshotReady\(\)/.test(shotJs) && /pointerdown/.test(shotJs) && /commitScreenshot/.test(shotJs) && /\.selection\{/.test(shotCss);
+const shotNoHotkey = !/screenshotHotkey/.test(mainSrc + utilsSrc + rendererSrc + overlaySrc) && !/globalShortcut\.register\([^)]*[Ss]creenshot/.test(mainSrc);
+for (const [label, ok] of [['Screenshot frozen frame', frozenFrame], ['Screenshot selector safety', selectorSafety], ['Screenshot PNG commit', shotCommit], ['Screenshot IPC bridge', shotBridge], ['Screenshot UI + tray', shotUi], ['Screenshot selector window', shotWindow], ['Screenshot no hotkey', shotNoHotkey]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
 }

@@ -607,3 +607,56 @@ asserts trash/restore metadata plus the absence of leaked session directories.
 | `dist/WickedClips-Setup-1.0.0.exe` | `b50c9a4aa82fbeaddb62314ba2e6c4f2ef6ff8518bcfea9e3cdef8a3b093752b` |
 | `dist/win-unpacked/resources/app.asar` | `2f495f379ca12e01aa7686531e8d654f78658cc378bfa12c338efcd98a848141` |
 | `dist-packed/app.asar` (hot-swap ASAR) | `00b1dd8428d6152997a37e69ddce43b3e6934eb6fe2d5ea569c9cfa4aa7d0ce3` |
+
+## Built-in screenshot tool (frozen-frame region + full screen)
+
+Adds a screenshot tool that is easier and safer than the Windows Snipping Tool
+for this app: one frozen display frame is captured with `desktopCapturer`
+**before** the selector exists, then a frameless, content-protected selector
+window shows that still frame as its backdrop. There is no live desktop stream
+in the selector, no global hotkey, no raw mouse/keyboard hook and no capture of
+the selector's own UI.
+
+- Dashboard **Screenshot** button, tray **Take Screenshot** item and a dedicated
+  `screenshot.html` / `screenshot.js` / `screenshot.css` selector window.
+- Drag any region on the frozen frame or choose **Full Screen**; Esc / Cancel
+  closes without saving. Selector is shown only after the frame is ready.
+- Commit path crops the original `nativeImage` in main for pixel-exact region
+  coordinates, writes a unique PNG to the clip output folder, copies PNG bytes
+  to the clipboard with Electron 45's `ClipboardItem` API and inserts a
+  `kind:'still'` library record. Retention, storage totals and Recent library
+  understand screenshots.
+- Image-aware previews in the dashboard hero/library/mini panes, recent/favorite
+  thumbnails and the side panel; video-only
+  export/trim/bookmark controls are disabled for stills instead of producing
+  broken previews or FFmpeg errors.
+- Shared `writeClipboardPng()` keeps copied video stills and screenshots on the
+  same code path. Capture overlays and app errors remain excluded from saved
+  full-desktop clips.
+- Smoke harness now uses CDP `/json/list` with a hard timeout (the installed
+  first launch could stall `/json`) and a longer dashboard readiness poll with
+  diagnostics on timeout.
+
+Commit: `064034e`
+
+### Verification
+
+- `node --check` clean on all app and tool sources.
+- `npm run verify`: all guards OK, including seven new screenshot guards.
+- `npm run pack` / `npm run dist`: OK.
+- Packaged build `npm run smoke`: **SMOKE PASS** — full H.264 capture/decode,
+  clipboard, retention, trash/restore metadata, mic test, one buffer session
+  after reconfigures, 0 errors, plus full-screen and region PNG captures with
+  clipboard result, PNG header/dimensions and `kind:'still'` library entries.
+- Elevated NSIS reinstall (exit 0); installed ASAR byte-identical to built ASAR.
+- Installed build `npm run smoke`: **SMOKE PASS** with the same screenshot and
+  stability coverage, 0 app/renderer/console errors.
+- Desktop shortcut `C:\Users\Public\Desktop\Wicked Clips.lnk` launched
+  "Wicked Clips - Capture Studio"; no Wicked/ffmpeg processes remained.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `91290a120597585964a36bf98c657096ad1d82b243992c036a5b7813a1191bf6` |
+| `dist/win-unpacked/resources/app.asar` | `9970c82bf43fda27c90c6f5a51247b9c3999ca4d8ce047ee8431236c9ca92008` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `822b1f0c94260d7c95351a8b7abdb5c29dee8b0c30c0cadd7816e2f74b65db65` |
+

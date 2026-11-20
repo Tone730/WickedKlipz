@@ -43,6 +43,9 @@ function icon(){return path.join(__dirname,'assets','icon.ico')}
 function ffmpegPath(){if(app.isPackaged&&process.platform==='win32')return path.join(process.resourcesPath,'bin','ffmpeg.exe');return require('ffmpeg-static')}
 function verifyFFmpeg(){const bin=ffmpegPath();if(!bin||!fs.existsSync(bin))throw Error('Bundled FFmpeg could not be located. Rebuild the installer with BUILD_WINDOWS_INSTALLER.bat. The recorder never needs OBS or a separate FFmpeg installation.');return bin}
 let settings={...DEFAULT_SETTINGS},clips=[],win=null,captureWin=null,captureReady=false,side=null,toast=null,tray=null,shouldQuit=false;
+// The screenshot selector is a short-lived, full-display window fed by one frozen frame.
+// It never opens a live capture stream and never installs a global input hook.
+let screenshotWin=null,screenshotFrame=null,screenshotBusy=false;
 // Fire-and-forget capture commands issued before the hidden worker has finished loading
 // are queued here and flushed when it announces capture-ready. Without this, an early
 // preset click or Save Replay from the tray is delivered to a document with no listener.
@@ -114,6 +117,71 @@ let sideAnimation=null;
 function slide(open){if(!side||side.isDestroyed())makeSide();if(sideAnimation){clearInterval(sideAnimation);sideAnimation=null}const from=side.getBounds().x;const to=sideBounds(open).x;const target=sideBounds(open);side.setBounds({...target,x:from});if(open){side.show();side.focus();side.setAlwaysOnTop(true,'screen-saver')}
   let i=0;sideAnimation=setInterval(()=>{if(!side||side.isDestroyed()){clearInterval(sideAnimation);sideAnimation=null;return}i++;const t=Math.min(1,i/11),k=1-Math.pow(1-t,3);try{side.setPosition(Math.round(from+(to-from)*k),target.y)}catch{}if(t>=1){clearInterval(sideAnimation);sideAnimation=null;if(!open){const old=side;side=null;old.destroy()}}},15)}
 function toggleSide(){if(side&&!side.isDestroyed()&&side.isVisible())slide(false);else slide(true)}
+
+// Screenshot v1: capture one frame from the display under the cursor BEFORE the selector
+// exists, then show a frameless window over that display with the frozen frame as a backdrop.
+// Cropping happens in main from the original nativeImage, so region coordinates stay exact.
+function closeScreenshot(){
+  const old=screenshotWin;screenshotWin=null;screenshotFrame=null;screenshotBusy=false;
+  if(old&&!old.isDestroyed())try{old.destroy()}catch{}
+}
+async function captureScreenshotFrame(){
+  const display=screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const size={width:Math.max(1,Math.round(display.bounds.width*display.scaleFactor)),height:Math.max(1,Math.round(display.bounds.height*display.scaleFactor))};
+  const raw=await desktopCapturer.getSources({types:['screen'],thumbnailSize:size});
+  const screens=raw.filter(s=>s.id.startsWith('screen:'));
+  const source=screens.find(s=>String(s.display_id)===String(display.id))||screens.find(s=>s.id===`screen:${display.id}:0`)||screens[0];
+  if(!source)throw Error('No display is available for a screenshot.');
+  const image=source.thumbnail;
+  if(!image||image.isEmpty())throw Error('The frozen screenshot frame was empty.');
+  const png=image.toPNG();
+  if(!png.length)throw Error('The frozen screenshot frame could not be encoded.');
+  const actual=image.getSize();
+  return {image,dataUrl:'data:image/png;base64,'+png.toString('base64'),width:actual.width,height:actual.height,bounds:{...display.bounds}};
+}
+async function openScreenshot(){
+  if(screenshotBusy)return;
+  if(screenshotWin&&!screenshotWin.isDestroyed()){screenshotWin.focus();return}
+  screenshotBusy=true;
+  let current=null;
+  try{
+    const frame=await captureScreenshotFrame();
+    current=new BrowserWindow({...frame.bounds,frame:false,transparent:true,resizable:false,movable:false,minimizable:false,maximizable:false,fullscreenable:false,skipTaskbar:true,show:false,alwaysOnTop:true,backgroundColor:'#00000000',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false,backgroundThrottling:false}});
+    screenshotWin=current;screenshotFrame=frame;
+    current.setContentProtection(true);
+    current.loadFile('screenshot.html');
+    current.on('closed',()=>{if(screenshotWin===current){screenshotWin=null;screenshotFrame=null;screenshotBusy=false}});
+    current.on('blur',()=>{if(screenshotWin===current)closeScreenshot()});
+    current.webContents.on('did-fail-load',(_e,code,description)=>{if(screenshotWin===current){notice('Screenshot failed',description||`Loader error ${code}`);closeScreenshot()}});
+    current.webContents.on('render-process-gone',()=>{if(screenshotWin===current){notice('Screenshot failed','The selector window closed unexpectedly.');closeScreenshot()}});
+  }catch(e){
+    if(current&&!current.isDestroyed())try{current.destroy()}catch{}
+    screenshotWin=null;screenshotFrame=null;
+    notice('Screenshot failed',error(e));
+  }finally{screenshotBusy=false}
+}
+function screenshotSource(ev){return screenshotWin&&!screenshotWin.isDestroyed()&&ev.sender===screenshotWin.webContents}
+function clampScreenshotRect(rect,width,height){
+  const x=clamp(Math.round(Number(rect?.x)||0),0,width-1),y=clamp(Math.round(Number(rect?.y)||0),0,height-1);
+  const right=clamp(Math.round((Number(rect?.x)||0)+(Number(rect?.width)||0)),x+1,width);
+  const bottom=clamp(Math.round((Number(rect?.y)||0)+(Number(rect?.height)||0)),y+1,height);
+  return {x,y,width:right-x,height:bottom-y};
+}
+function clamp(n,min,max){return Math.max(min,Math.min(max,n))}
+async function commitScreenshot(rect){
+  const shot=screenshotFrame;
+  if(!shot)throw Error('The frozen screenshot frame is no longer available.');
+  const crop=clampScreenshotRect(rect,shot.width,shot.height);
+  const png=shot.image.crop(crop).toPNG();
+  if(!png.length)throw Error('The selected region produced an empty PNG.');
+  const out=unique(path.join(outputDir(),`Wicked_Shot_${new Date().toISOString().replace(/[:.]/g,'-')}_${crop.width}x${crop.height}.png`));
+  fs.writeFileSync(out,png);
+  const copied=await writeClipboardPng(png);
+  const item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:png.length,created:Date.now(),duration:0,kind:'still',markers:[]});
+  enforceRetention().catch(()=>{});
+  notice('Screenshot saved',`${crop.width}×${crop.height} PNG${copied?' • copied to clipboard':' • clipboard unavailable'}`,false);
+  return {ok:true,copied,path:out,width:crop.width,height:crop.height,clip:item};
+}
 let toastTimer=null;
 function showToast(title,body){const r=screen.getPrimaryDisplay().workArea;const bounds={x:r.x+r.width-385,y:r.y+23,width:365,height:108};
   // Reuse one toast window: spawning a fresh renderer for every notice caused avoidable lag spikes.
@@ -142,7 +210,7 @@ function addClipMarker(id,seconds){
 }
 let rebuildTray=()=>{};
 function makeTray(){tray=new Tray(icon());tray.setToolTip('Wicked Clips — Standalone instant replays');rebuildTray=()=>tray.setContextMenu(Menu.buildFromTemplate([
-  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
+  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Take Screenshot',click:()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)))}},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
   {type:'separator'},{label:'Open Clip Folder',click:()=>shell.openPath(outputDir())},{label:'Quit',click:()=>{shouldQuit=true;app.quit()}}
   ]));rebuildTray();tray.on('click',toggleSide);tray.on('double-click',()=>openWindow())}
 async function sources(){const raw=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});return raw.filter(s=>s.id.startsWith('screen:')||!(/wicked clips/i.test(s.name))).map(s=>({id:s.id,name:s.name,kind:s.id.startsWith('screen:')?'desktop':'game'}))}
@@ -282,29 +350,42 @@ function purgeTrash(id){loadTrash();const i=id?trash.findIndex(t=>String(t.id)==
   saveTrash();return trashSnapshot()}
 // On-demand read of the output folder and its subfolders. refreshLibrary() already reads
 // the same files every time the user opens the library, so this adds no watcher or polling.
-function storageStats(){const dir=outputDir();const groups={'Saved clips':0,'Discord exports':0,'Recently Deleted':0,'Segments & other':0};let files=0;
+function storageStats(){const dir=outputDir();const groups={'Saved clips':0,'Discord exports':0,'Screenshots':0,'Recently Deleted':0,'Segments & other':0};let files=0;
   const walk=(d,depth)=>{if(depth>4)return;let entries=[];try{entries=fs.readdirSync(d,{withFileTypes:true})}catch{return}
     for(const e of entries){const p=path.join(d,e.name);if(e.isDirectory()){walk(p,depth+1);continue}
       if(!e.isFile())continue;let size=0;try{size=fs.statSync(p).size}catch{continue}
       files++;
       if(p.startsWith(trashDir()+path.sep))groups['Recently Deleted']+=size;
+      else if(/\.png$/i.test(e.name))groups['Screenshots']+=size;
       else if(/\.(webm|mkv|mp4)$/i.test(e.name))groups[/\.mp4$/i.test(e.name)?'Discord exports':'Saved clips']+=size;
       else groups['Segments & other']+=size;
     }};
   walk(dir,0);
   const total=Object.values(groups).reduce((a,b)=>a+b,0);
   return {total,files,groups,freeMB:metrics().diskFreeMB}}
+// Electron 45 replaced clipboard.writeImage with the W3C ClipboardItem API. Both video
+// stills and screenshots share this path so PNG bytes are copied the same way everywhere.
+async function writeClipboardPng(png){
+  if(!png||!png.length)throw Error('There are no PNG bytes to copy.');
+  try{await clipboard.write([new ClipboardItem({'image/png':new Blob([new Uint8Array(png)],{type:'image/png'})})]);return true}
+  catch(e){console.warn('Wicked Clips clipboard PNG:',error(e));return false}
+}
 // Copy the clip's H.264 Matroska source to the clipboard as PNG bytes via the bundled FFmpeg.
 // A short, bounded helper invocation only on explicit user action; no dependency added.
-async function copyClipImage(id){const c=safeClip(id),tmp=fs.mkdtempSync(path.join(os.tmpdir(),'wicked-copy-'));
+async function copyClipImage(id){const c=safeClip(id);
+  if(c.kind==='still'){
+    const copied=await writeClipboardPng(fs.readFileSync(c.path));
+    if(!copied)throw Error('Clipboard access was unavailable.');
+    return {ok:true};
+  }
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'wicked-copy-'));
   try{const out=path.join(tmp,'clip.png');
     await new Promise((resolve,reject)=>{const p=spawn(ffmpegPath(),['-hide_banner','-loglevel','error','-ss','1','-i',c.path,'-frames:v','1','-vf','scale=1280:-2','-y',out],{windowsHide:true});
       const timer=setTimeout(()=>p.kill(),12000);let err='';p.stderr.on('data',b=>err=(err+b.toString()).slice(-800));
       p.on('error',reject);p.on('close',code=>{clearTimeout(timer);if(code!==0)reject(Error(err||`FFmpeg exited ${code}`));else resolve()})});
-    // Electron 45 replaced clipboard.writeImage with the W3C ClipboardItem API.
     const png=nativeImage.createFromPath(out).toPNG();
     if(!png||!png.length)throw Error('FFmpeg produced an empty frame.');
-    await clipboard.write([new ClipboardItem({'image/png':new Blob([new Uint8Array(png)],{type:'image/png'})})]);
+    if(!await writeClipboardPng(png))throw Error('Clipboard access was unavailable.');
     return {ok:true};
   }finally{try{fs.rmSync(tmp,{recursive:true,force:true})}catch{}}}
 // Saved-clip retention. The rolling buffer prunes its own segments every 3 seconds, but
@@ -473,6 +554,7 @@ async function runGif(clip,trim){
   }catch(e){try{fs.unlinkSync(out)}catch{};throw Error('GIF export failed: '+error(e))}
 }
 function runExport(clip,target,trim,opts={}){
+  if(clip.kind==='still')throw Error('Screenshots are PNG files already. Copy or open them directly.');
   if(processing)throw Error('Another export is already running.');
   const task=async()=>{processing=true;activeClipPaths.add(clip.path);update();
     try{const format=opts.format||'mp4';
@@ -635,6 +717,21 @@ ipcMain.handle('copy-clip-image',(_e,id)=>copyClipImage(id));
 ipcMain.handle('mic-test',()=>micTest());
 ipcMain.handle('choose-folder',async()=>{const p=await dialog.showOpenDialog(side?.isVisible()?side:win,{properties:['openDirectory','createDirectory']});return p.canceled?null:p.filePaths[0]});ipcMain.handle('open-folder',()=>shell.openPath(outputDir()));
 ipcMain.handle('side',()=>toggleSide());ipcMain.handle('side-hide',()=>slide(false));ipcMain.handle('toggle-capture',()=>{requestCaptureToggle();return true});ipcMain.handle('window',(_e,action)=>{if(action==='minimize')win.minimize();else if(action==='hide'){const target=win;win=null;target.destroy()}else if(action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();else if(action==='show')openWindow();else if(action==='library')openWindow('library');else if(action==='settings')openWindow('settings')});
+// Screenshot surface: every message is bound to the one live selector window.
+ipcMain.handle('screenshot',()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)));return true});
+ipcMain.handle('screenshot-frame',ev=>{
+  if(!screenshotSource(ev)||!screenshotFrame)throw Error('Screenshot frame is no longer available.');
+  return {dataUrl:screenshotFrame.dataUrl,width:screenshotFrame.width,height:screenshotFrame.height};
+});
+ipcMain.on('screenshot-ready',ev=>{
+  if(!screenshotSource(ev)||!screenshotWin)return;
+  screenshotWin.show();screenshotWin.focus();screenshotWin.setAlwaysOnTop(true,'screen-saver');
+});
+ipcMain.on('screenshot-cancel',ev=>{if(screenshotSource(ev))closeScreenshot()});
+ipcMain.handle('screenshot-commit',async(ev,rect)=>{
+  if(!screenshotSource(ev))throw Error('Screenshot selector is no longer active.');
+  return commitScreenshot(rect);
+});
 ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev'});
 ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev'});
 ipcMain.handle('update-install',()=>updater?updater.install():false);

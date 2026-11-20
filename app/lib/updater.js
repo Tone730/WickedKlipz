@@ -8,6 +8,11 @@ const path=require('path');
 
 const CHECK_INTERVAL=6*60*60*1000;
 const FIRST_CHECK_DELAY=12*1000;
+// Auto-update is deliberately OFF until a real release exists. The configured feed
+// is only a placeholder, so leaving it live makes CHECK UPDATES a dead button that
+// always reports "no releases". Flip this to true after publishing the installer and
+// latest.yml to the URL in app-update.yml; no other code needs to change.
+const AUTO_UPDATE_ENABLED=false;
 
 function notesText(notes){
   if(!notes)return '';
@@ -23,10 +28,10 @@ function friendlyUpdateError(error){
 }
 
 function createUpdater({onStatus,onReady,onError}={}){
-  const status={state:app.isPackaged?'idle':'dev',version:null,notes:'',percent:0,error:null};
+  const status={state:AUTO_UPDATE_ENABLED?(app.isPackaged?'idle':'dev'):'dev',version:null,notes:'',percent:0,error:null};
   const push=patch=>{Object.assign(status,patch);try{onStatus&&onStatus({...status})}catch{}};
   let autoUpdater=null,checking=false,timer=null;
-  if(app.isPackaged){
+  if(AUTO_UPDATE_ENABLED&&app.isPackaged){
     const feed=path.join(process.resourcesPath||'','app-update.yml');
     if(fs.existsSync(feed)){
       try{autoUpdater=require('electron-updater').autoUpdater}catch{status.state='unconfigured'}

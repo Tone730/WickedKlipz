@@ -301,3 +301,70 @@ safepoints at the commit below:
 
 - `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A
 - `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B
+
+---
+
+## Retention + honest-updater + native-preset build — hashes and promotion (2026-11-20)
+
+### What changed
+
+- **Saved-clip retention (keep newest N).** New `maxClips` setting (default 50,
+  `0` = unlimited, clamped 0–1000) with a "KEEP NEWEST CLIPS" selector in
+  Settings. `clipsToPrune()` sorts by creation time; `enforceRetention()` runs
+  at startup, after every save, after exports and on a 5-minute timer. Clips
+  feeding an export are protected via `activeClipPaths`, and pruning is deferred
+  for the whole duration of a batch so queued clips stay available. Pruned clips
+  are removed from the in-memory catalog and the renderer is refreshed *before*
+  their files are unlinked, closing a stale-`clip-url` race (a speculative
+  preview request for a just-pruned clip now resolves to `null` instead of
+  throwing an unhandled IPC error).
+- **Auto-update honestly off until a real release exists.** The configured feed
+  is a placeholder with no published release, so leaving checks live made
+  `CHECK UPDATES` a dead button that always reported "no releases".
+  `AUTO_UPDATE_ENABLED=false` now disables feed checks in every build and
+  reports `dev`/`unconfigured`; the `CHECK UPDATES` button is disabled with an
+  explanatory tooltip. No release was published.
+- **No more unsupported 1440p promise.** The physical display is 1920x1080, so a
+  1440p preset could never exceed the source. The "Max Quality" preset now uses
+  `native` resolution and its label reads "Native · 60 FPS" in both the dashboard
+  and the side panel. The HUD/replay-live notice reports the real captured size
+  from live telemetry. Manual resolution options are unchanged.
+- **Committed runtime smoke test** (`npm run smoke`, `tools/smoke.js`): starts
+  the packaged/installed app in an isolated profile, seeds an over-limit library
+  to verify retention at startup and after a save, asserts the updater is off and
+  the `CHECK UPDATES` button is disabled, checks the new UI controls and preset
+  label, starts real capture, saves a clip, decodes it with the bundled FFmpeg,
+  checks for restarts/crashes and any app/renderer error, and cleans up. This
+  caught the retention preview race described above.
+- No change to capture, GPU export acceleration, clean-capture toast suppression,
+  branding, Discord link or storage keys.
+
+### Verification
+
+- `node --check` on all edited files; `npm run verify` — all guards OK including
+  `Updater off (dev)`, `Clip retention`, `Native preset label`,
+  `Runtime smoke test`, `Join Discord link` and `Clean capture UI`.
+- `npm run pack` and `npm run dist` succeeded (Electron 45.2.3 / Chromium 156,
+  electron-builder 26.18.0).
+- Packaged build: 4 consecutive `npm run smoke` runs — all `SMOKE PASS`, 0 app /
+  renderer / console errors, 0 dropped frames, 0 restarts, 1920x1080 H.264 clip
+  decoded OK each time.
+- Reinstalled the rebuilt installer with elevation (exit 0); installed ASAR
+  matches the built ASAR. Installed build `npm run smoke`: `SMOKE PASS` —
+  retention kept the 3 newest of 4 seeded clips and evicted the next-oldest
+  after save, updater state `dev` with the button disabled, UI showed
+  `retention=[0,25,50,100,250]` and preset `"Native · 60 FPS"`, capture
+  1920x1080 with 0 dropped frames, clip decoded OK, 0 errors.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `4cc9da857e8bdd16d1c36ad5f39187b5408b4452e4bdd6125986258a0b728ad8` |
+| `dist/win-unpacked/resources/app.asar` | `0fb1b7950e627ee09c806ebab857cc2e3b2770a2b0ee81d581a09544c789a5b4` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `b737ede7eb153b8c1963b173ca67256dcf538452503a40af325f19dddf023f94` |
+
+All QA checks passed. This build was reinstalled to
+`C:\Program Files\Wicked Clips` and verified end-to-end in both the packaged and
+installed builds, then mirrored to both safepoints at the commit below:
+
+- `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A
+- `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B

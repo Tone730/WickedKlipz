@@ -85,7 +85,23 @@ for (const [label, ok] of [['Capture watchdog', reliability], ['Health telemetry
   if (!ok) process.exitCode = 1;
 }
 
-const indexHtml = fs.readFileSync(path.join(working, 'index.html'), 'utf8');
+// Phase 4 guards: honest updater, bounded clip library, real resolution labels,
+// and a committed runtime smoke test so these fixes cannot silently regress.
+const updaterSrc = fs.readFileSync(path.join(working, 'lib/updater.js'), 'utf8');
+const indexSrc = fs.readFileSync(path.join(working, 'index.html'), 'utf8');
+const overlayHtml = fs.readFileSync(path.join(working, 'overlay.html'), 'utf8');
+const pkgScripts = require('../package.json').scripts || {};
+const updaterOff = /AUTO_UPDATE_ENABLED\s*=\s*false/.test(updaterSrc) && /btn\.disabled=off/.test(rendererSrc) && /\$\('updateBtn'\)\.disabled/.test(rendererSrc);
+const retention = /maxClips:\s*50/.test(utilsSrc) && /function clipsToPrune/.test(utilsSrc) && /async function enforceRetention/.test(mainSrc) && /activeClipPaths/.test(mainSrc) && /batching/.test(mainSrc) && /id="settingsMaxClips"/.test(indexSrc) && /maxClips:Number\(\$\('settingsMaxClips'\)\.value\)/.test(rendererSrc);
+const nativePreset = /resolution:'native'/.test(utilsSrc) && /<small>Native · 60 FPS<\/small>/.test(indexSrc) && /<small>Native·60<\/small>/.test(overlayHtml) && !/1440p · 60 FPS/.test(indexSrc);
+const smokeTest = fs.existsSync(path.join(root, 'tools', 'smoke.js')) && /smoke/.test(pkgScripts.smoke || '');
+const discordOk = /YwNQdu5pyh/.test(rendererSrc) && /YwNQdu5pyh/.test(overlaySrc) && /id="joinDiscord"/.test(indexSrc) && /id="joinDiscordSide"/.test(overlayHtml);
+for (const [label, ok] of [['Updater off (dev)', updaterOff], ['Clip retention', retention], ['Native preset label', nativePreset], ['Runtime smoke test', smokeTest], ['Join Discord link', discordOk]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
+const indexHtml = indexSrc;
 const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');
 if (!hasWLogo) process.exitCode = 1;

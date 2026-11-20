@@ -1,7 +1,7 @@
 'use strict';
 const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard}=require('electron');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
-const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim}=require('./lib/clip-utils');
+const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 app.setAppUserModelId('com.wickeddevelopment.clips');
@@ -175,7 +175,7 @@ function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive)re
   if(!buf.length)return;
   if(ctx.child.stdin.writableLength>16*1048576){if(!ctx.overloaded){ctx.overloaded=true;notice('Capture overloaded','The encoder is falling behind. Lower the resolution or quality, then restart the replay buffer.')}try{ctx.child.stdin.end()}catch{}return}
   try{ctx.child.stdin.write(buf)}catch(e){console.warn('Chunk write failed:',error(e))}}
-function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');recording=true;liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();notice('Instant replay is live',`${settings.fps} FPS • ${settings.resolution} • up to 5m rolling buffer`,false);return true}
+function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');recording=true;liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();const actual=captureHealth.width&&captureHealth.height?`${captureHealth.width}×${captureHealth.height}`:settings.resolution;notice('Instant replay is live',`${settings.fps} FPS • ${actual} • up to 5m rolling buffer`,false);return true}
 async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;recording=false;audioActive=false;engine=null;try{ctx.audioChild?.kill()}catch{};try{ctx.child.stdio[3]?.end()}catch{};try{ctx.child.stdin.end()}catch{}update();return true}
 // Non-blocking rolling-buffer cleanup. The original synchronous version walked
 // every segment with statSync/unlinkSync on the main thread every 3 seconds,
@@ -198,6 +198,35 @@ function catalog(item){clips.unshift(item);write(catalogFile(),clips);send('libr
 
 function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers})=>({id,name,size,created,duration,kind,markers:markers||[]}))}
 function safeClip(id){const c=clips.find(x=>x.id===String(id));if(!c||!fs.existsSync(c.path))throw Error('Clip file is missing. Refresh your clip library.');return c}
+
+// Saved-clip retention. The rolling buffer prunes its own segments every 3 seconds, but
+// saved clips used to accumulate forever. Keep only the newest N (settings.maxClips,
+// 0 = unlimited). Sources actively feeding an export are never deleted, and pruning is
+// deferred for the whole duration of a batch so queued clips stay available.
+const activeClipPaths=new Set();
+let batching=false,pruningClips=false,retentionAgain=false;
+async function enforceRetention(){
+  if(batching)return;
+  if(pruningClips){retentionAgain=true;return}
+  pruningClips=true;
+  try{
+    const limit=Number(settings.maxClips)||0;
+    const doomed=clipsToPrune(clips,limit).filter(c=>!activeClipPaths.has(c.path));
+    if(!doomed.length)return;
+    // Drop pruned clips from the in-memory catalog AND tell the renderer first, then
+    // delete the files. This closes the window where a clip is still addressable by
+    // clip-url but its file has already been unlinked (which threw "Clip file is missing").
+    const gone=new Set(doomed.map(c=>c.id));
+    clips=clips.filter(c=>!gone.has(c.id));
+    write(catalogFile(),clips);
+    send('library',listClips());
+    for(const c of doomed){try{await fs.promises.unlink(c.path)}catch{}}
+    notice('Clip library trimmed',`Removed ${doomed.length} oldest clip${doomed.length===1?'':'s'} (keeping the newest ${limit}).`);
+  }finally{
+    pruningClips=false;
+    if(retentionAgain){retentionAgain=false;setImmediate(()=>{enforceRetention().catch(()=>{})})}
+  }
+}
 function ffmpeg(args,{progress}={}){verifyFFmpeg();return new Promise((resolve,reject)=>{const cmd=spawn(ffmpegPath(),['-hide_banner','-nostdin',...args],{windowsHide:true}),lines=[];let settled=false;
     cmd.stderr.on('data',d=>{const t=d.toString();lines.push(t);if(lines.length>30)lines.shift();if(progress)progress(t)});
     cmd.on('error',e=>{if(!settled){settled=true;reject(Error('Cannot start bundled FFmpeg: '+error(e)))}});
@@ -231,7 +260,7 @@ async function saveReplay(){
       const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:now,duration:seconds,kind:'original',markers});
       notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);return item;
     }catch(e){try{fs.unlinkSync(out)}catch{};notice('Replay save failed',error(e).slice(0,180));throw e}
-    finally{try{fs.unlinkSync(manifest)}catch{}for(const p of paths)savedLocks.delete(p);saveTasks--;update()}};
+    finally{try{fs.unlinkSync(manifest)}catch{}for(const p of paths)savedLocks.delete(p);saveTasks--;update();enforceRetention().catch(()=>{})}};
   // Do not block hotkey events or gameplay while another save is finishing.
   const next=queue.then(job);queue=next.catch(()=>{});return {queued:true,segments:segments.length,requestedDuration:wanted}
 }
@@ -336,24 +365,28 @@ async function runGif(clip,trim){
 }
 function runExport(clip,target,trim,opts={}){
   if(processing)throw Error('Another export is already running.');
-  const task=async()=>{processing=true;update();
+  const task=async()=>{processing=true;activeClipPaths.add(clip.path);update();
     try{const format=opts.format||'mp4';
       if(format==='gif')return await runGif(clip,trim);
       if(format==='vertical')return await runVertical(clip,target,trim,opts.accurate);
       return await runDiscordMp4(clip,target,trim,opts.accurate);
-    }finally{processing=false;update()}};
+    }finally{processing=false;activeClipPaths.delete(clip.path);update();if(!batching)enforceRetention().catch(()=>{})}};
   return task()
 }
 async function runBatch(ids,mb,format,accurate){
   if(processing)throw Error('Another export is already running.');
   const results=[],failed=[],total=ids.length;
-  for(let i=0;i<total;i++){
-    send('progress',{value:Math.round(i/total*100),label:`Batch export ${i+1}/${total}…`});
-    try{results.push(await runExport(safeClip(ids[i]),mb,null,{format,accurate}))}
-    catch(e){failed.push(`${ids[i]}: ${error(e)}`)}
-  }
+  batching=true;
+  try{
+    for(let i=0;i<total;i++){
+      send('progress',{value:Math.round(i/total*100),label:`Batch export ${i+1}/${total}…`});
+      try{results.push(await runExport(safeClip(ids[i]),mb,null,{format,accurate}))}
+      catch(e){failed.push(`${ids[i]}: ${error(e)}`)}
+    }
+  }finally{batching=false}
   send('progress',{value:100,label:'Batch complete'});
   notice('Batch export complete',`${results.length} exported${failed.length?', '+failed.length+' failed':''}.`);
+  enforceRetention().catch(()=>{});
   return {results,failed};
 }
 const captureRequests=new Map();let captureSequence=0;
@@ -395,7 +428,7 @@ app.whenReady().then(()=>{
     const trusted=!!captureWin&&!captureWin.isDestroyed()&&contents.id===captureWin.webContents.id;
     callback(trusted&&['display-capture','media'].includes(permission));
   });
-  makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>send('health',captureHealth),1000).unref();app.on('activate',()=>openWindow());startUpdates();
+  makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>{enforceRetention().catch(()=>{})},5*60*1000).unref();setImmediate(()=>{enforceRetention().catch(()=>{})});setInterval(()=>send('health',captureHealth),1000).unref();app.on('activate',()=>openWindow());startUpdates();
 }).catch(e=>{dialog.showErrorBox('Wicked Clips',error(e));app.quit()});
 app.on('before-quit',()=>{shouldQuit=true;if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{}}});app.on('will-quit',()=>globalShortcut.unregisterAll());app.on('window-all-closed',()=>{});
 function outputDevices(){return new Promise(resolve=>{
@@ -440,7 +473,12 @@ ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroy
 ipcMain.handle('capture-reconfigure',(_ev,patch)=>reconfigureCapture(patch||{}));
 ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
 ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
-ipcMain.handle('clips',()=>listClips());ipcMain.handle('clip-url',(_e,id)=>pathToFileURL(safeClip(id).path).href);ipcMain.handle('open-clip',(_e,id)=>shell.showItemInFolder(safeClip(id).path));
+ipcMain.handle('clips',()=>listClips());
+// Preview URLs are requested speculatively as the library re-renders. A clip can be
+// trimmed by retention between render and this call, so answer null instead of throwing
+// an unhandled IPC error for a stale id; the renderer simply skips that preview.
+ipcMain.handle('clip-url',(_e,id)=>{const c=clips.find(x=>x.id===String(id));return c&&fs.existsSync(c.path)?pathToFileURL(c.path).href:null});
+ipcMain.handle('open-clip',(_e,id)=>shell.showItemInFolder(safeClip(id).path));
 // opts: {format:'mp4'|'gif'|'vertical', accurate:boolean}. GIF ignores the size target.
 ipcMain.handle('export',(_e,id,mb,trim,opts)=>runExport(safeClip(id),Math.max(8,Math.min(500,+mb||settings.discordMB)),trim,opts||{}));
 ipcMain.handle('batch-export',(_e,ids,mb,format,accurate)=>{const list=Array.isArray(ids)?ids.filter(x=>typeof x==='string'):[];if(!list.length)throw Error('Select at least one clip.');if(list.length>50)throw Error('Select 50 clips or fewer per batch.');return runBatch(list,Math.max(8,Math.min(500,+mb||settings.discordMB)),format||'mp4',!!accurate)});

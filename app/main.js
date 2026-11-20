@@ -471,7 +471,7 @@ ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mod
 ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Wicked Clips capture',String(details).slice(0,280))});
 
 ipcMain.handle('capture-reconfigure',(_ev,patch)=>reconfigureCapture(patch||{}));
-ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
+ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
 ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
 ipcMain.handle('clips',()=>listClips());
 // Preview URLs are requested speculatively as the library re-renders. A clip can be
@@ -491,8 +491,8 @@ ipcMain.handle('rename-clip',(_e,id,name)=>{
   const base=String(name??'').trim().replace(/[<>:"\/\\|?*\x00-\x1f]/g,'').replace(/\s+/g,' ').slice(0,120);
   if(!base)throw Error('Enter a name for this clip.');
   const target=unique(path.join(path.dirname(c.path),base+path.extname(c.path)));
-  fs.renameSync(c.path,target);
-  c.path=target;c.name=path.basename(target);
+  // A no-op rename must not create a "_2" duplicate of the same file.
+  if(path.resolve(target)!==path.resolve(c.path)){fs.renameSync(c.path,target);c.path=target;c.name=path.basename(target)}
   write(catalogFile(),clips);send('library',listClips());
   return {id:c.id,name:c.name};
 });

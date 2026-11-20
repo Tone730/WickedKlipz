@@ -16,6 +16,12 @@ const userData = path.join(base, 'userdata');
 const clipsDir = path.join(base, 'clips');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const log = (...a) => console.log(...a);
+// Windows can keep a short handle on the isolated profile after the app exits.
+// Retry cleanup so a transient EPERM never turns a passing run into a false failure.
+function removeBase() {
+  try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 }); }
+  catch (e) { if (e && e.code !== 'ENOENT') console.error('cleanup warning:', e.message); }
+}
 
 function fail(msg) { throw new Error(msg); }
 function runFfmpeg(args) {
@@ -42,7 +48,7 @@ async function waitForFile(before, timeoutMs = 30000) {
 
 (async () => {
   let app = null, cdp = null;
-  fs.rmSync(base, { recursive: true, force: true });
+  removeBase();
   fs.mkdirSync(userData, { recursive: true });
   fs.mkdirSync(clipsDir, { recursive: true });
   fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({
@@ -144,6 +150,15 @@ async function waitForFile(before, timeoutMs = 30000) {
     if (!/Native/i.test(ui.preset) || /1440p/i.test(ui.preset)) fail('High preset still promises 1440p');
     if (!ui.discord) fail('Join Discord button is missing');
 
+    // Audit regression: the bookmark shortcut must be displayed and actually rebound.
+    const bmLabel = await ev(`document.getElementById('bookmarkHotkey').value`);
+    if (!bmLabel || /PRESS/i.test(bmLabel)) fail('Bookmark hotkey input is blank in the dashboard');
+    const dupStatus = JSON.parse(await ev(`window.wicked.state().then(cur=>window.wicked.settings({bookmarkHotkey:cur.settings.clipHotkey}).then(s=>JSON.stringify(s.hotkeyStatuses)))`));
+    if (!Object.values(dupStatus).includes('Already assigned')) fail('Changing the bookmark hotkey did not rebind it (no duplicate detected)');
+    const restored = JSON.parse(await ev(`window.wicked.settings({bookmarkHotkey:'CommandOrControl+Shift+B'}).then(s=>JSON.stringify(s.hotkeyStatuses))`));
+    if (Object.values(restored).includes('Already assigned')) fail('Bookmark hotkey did not restore cleanly');
+    log(`hotkeys: bookmark label="${bmLabel}" rebind=OK`);
+
     // Start the rolling buffer (retry covers the first-run permission race).
     let started = false;
     for (let i = 0; i < 5 && !started; i++) {
@@ -203,7 +218,7 @@ async function waitForFile(before, timeoutMs = 30000) {
     process.exitCode = 1;
   } finally {
     try { cdp?.close(); } catch {}
-    if (app && app.exitCode === null) { app.kill(); await sleep(1200); if (app.exitCode === null) try { app.kill('SIGKILL'); } catch {} }
-    fs.rmSync(base, { recursive: true, force: true });
+    if (app && app.exitCode === null) { app.kill(); await sleep(1200); if (app.exitCode === null) try { app.kill('SIGKILL'); } catch {} await sleep(600); }
+    removeBase();
   }
 })();

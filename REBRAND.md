@@ -368,3 +368,73 @@ installed builds, then mirrored to both safepoints at the commit below:
 
 - `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A
 - `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B
+
+---
+
+## Audit / hotfix build — hashes and promotion (2026-11-20)
+
+### What changed
+
+A full code audit plus runtime probing (CDP against the packaged app) found and
+fixed these issues without changing capture, exports, retention, branding or the
+Discord link:
+
+- **Bookmark shortcut did not rebind.** `bookmarkHotkey` was omitted from the
+  `rebind` list in `main.js`, so changes were saved but not applied until a full
+  app restart. Added it to the rebind list in both direct settings and the
+  side-panel hotkey flow.
+- **Bookmark shortcut field was blank.** The dashboard's `audioVisualState()`
+  and the side panel's `syncConfig()` both omitted `bookmarkHotkey` from their
+  hotkey-label loops, so the field showed a placeholder instead of the active
+  binding. Both now display it.
+- **Side-panel preview race.** The dashboard guards a null `clip-url` response
+  (a clip pruned by retention between render and preview), but the side panel
+  still assigned it to `video.src`. It now skips null URLs just like the
+  dashboard.
+- **Favorite thumbnails never loaded.** `renderFavorites()` built `<video>`
+  elements but never requested their preview URL; it now calls
+  `decorateThumbnail()`.
+- **No-op rename created a duplicate.** Renaming a clip to its current name
+  passed through `unique()` and produced a `_2` copy. It now detects the
+  unchanged path and leaves the file alone.
+- **Source refresh could throw while recording.** With no game window available,
+  `refreshSources()` tried to switch back to Full Desktop via `settings()`,
+  which is rejected during capture. It now shows a clear message and leaves the
+  source alone until capture is stopped.
+- **Smoke harness cleanup was flaky on Windows.** Transient `EPERM` while
+  removing the isolated test profile could fail an otherwise passing run.
+  Cleanup now retries and treats non-fatal warnings as warnings.
+
+### Verification
+
+- `node --check` on all 11 source files; `npm run verify` — all guards OK,
+  including the new `Bookmark hotkey rebind`, `Side preview null guard`,
+  `Favorite thumbnails` and `No-op rename safety` checks.
+- `npm run pack` and `npm run dist` succeeded (Electron 45.2.3, electron-builder
+  26.18.0).
+- Packaged build: multiple `npm run smoke` runs — all `SMOKE PASS` with the new
+  runtime hotkey assertions, 0 errors / restarts / dropped frames, 1920x1080
+  H.264 clip decoded OK.
+- Runtime probes confirmed both hotkey fields now display `CTRL + SHIFT + B`,
+  changing the bookmark shortcut updates the field and registers immediately,
+  and the side panel shows the new binding.
+- Deep integration pass on the packaged build: real capture and save, MP4
+  export (60 fps via `h264_amf`), GIF export, vertical 9:16 export, diagnostics
+  export test (`PASS`, AMF, within limit), sanitized rename, favorite thumbnail,
+  two-clip batch export — all succeeded with 0 app / renderer / console errors
+  and 0 restarts.
+- Reinstalled with elevation (exit 0); installed ASAR matches the built ASAR.
+  Installed build `npm run smoke`: `SMOKE PASS` with 0 errors.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `81e72297fc8d289013fb172403d1d81e32fa28797e47cf56e5687e235295fde1` |
+| `dist/win-unpacked/resources/app.asar` | `a99244acbab3770096fa557fe7a88045da8f06e9e320e51c2e48cd49d2aeee35` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `0390c38c9cc35ee5978cf77ebadf98e57ca494da9c3cee07d04f72ab8e75dbae` |
+
+All QA checks passed. This build was reinstalled to
+`C:\Program Files\Wicked Clips` and verified end-to-end in both the packaged and
+installed builds, then mirrored to both safepoints at the commit below:
+
+- `C:\Users\Wick\AeroClips-RE` — SAFEPOINT A
+- `C:\Users\Wick\WickedClips-SAFEPOINT` — SAFEPOINT B

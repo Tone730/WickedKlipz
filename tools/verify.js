@@ -101,6 +101,19 @@ for (const [label, ok] of [['Updater off (dev)', updaterOff], ['Clip retention',
   if (!ok) process.exitCode = 1;
 }
 
+// Regression guards for the audit fixes: bookmark hotkey must actually rebind and
+// display in both surfaces, stale side-panel previews must be skipped, favorites
+// must get thumbnails, and a no-op rename must not create a "_2" duplicate.
+const bookmarkRebind = /'overlayHotkey','bookmarkHotkey'/.test(mainSrc) && /'overlayHotkey','bookmarkHotkey'/.test(rendererSrc);
+const sideBookmarkInput = /\['sideBookmarkHotkey','bookmarkHotkey'\]/.test(overlaySrc);
+const sideNullPreview = /if\(!uri\|\|clipId!==id\)return;/.test(overlaySrc);
+const favoriteThumbs = /appendChild\(btn\);decorateThumbnail\(video,c\.id\)/.test(rendererSrc);
+const safeRename = /path\.resolve\(target\)!==path\.resolve\(c\.path\)/.test(mainSrc);
+for (const [label, ok] of [['Bookmark hotkey rebind', bookmarkRebind && sideBookmarkInput], ['Side preview null guard', sideNullPreview], ['Favorite thumbnails', favoriteThumbs], ['No-op rename safety', safeRename]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
 const indexHtml = indexSrc;
 const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');

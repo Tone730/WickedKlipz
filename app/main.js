@@ -1,5 +1,5 @@
 'use strict';
-const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard}=require('electron');
+const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard,ClipboardItem,nativeImage}=require('electron');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
 const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
@@ -17,6 +17,8 @@ app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('force_high_performance_gpu');
 // Route MediaRecorder through Chromium's platform video encoder so H.264 runs on NVENC instead of CPU.
 app.commandLine.appendSwitch('enable-features','MediaRecorderUseMediaVideoEncoder');
+// The hidden worker plays a short save chime without a click in its own window.
+app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
 const pathBase=()=>app.getPath('userData');
 const settingsFile=()=>path.join(pathBase(),'settings.json');
 const catalogFile=()=>path.join(pathBase(),'clips.json');
@@ -48,6 +50,8 @@ const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','Wicked
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
+// Fire-and-forget command to the hidden capture worker (used for the save chime).
+function captureCommand(payload){if(captureWin&&!captureWin.isDestroyed()&&!captureWin.webContents.isDestroyed())try{captureWin.webContents.send('capture-command',payload)}catch{}}
 function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath())),captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,presets:QUALITY_PRESETS}}
 function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`)}
 function notice(title,body='',onScreen=true){
@@ -199,6 +203,71 @@ function catalog(item){clips.unshift(item);write(catalogFile(),clips);send('libr
 function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers})=>({id,name,size,created,duration,kind,markers:markers||[]}))}
 function safeClip(id){const c=clips.find(x=>x.id===String(id));if(!c||!fs.existsSync(c.path))throw Error('Clip file is missing. Refresh your clip library.');return c}
 
+// Recently Deleted: trashing a saved clip moves its file into a hidden subfolder and keeps
+// a small catalog so it can be restored. Nothing is permanently removed until the user
+// empties the bin; startup self-heals stale entries whose file disappeared. All work is
+// on-demand user action — there is no sweeper or background timer.
+const trashDir=()=>path.join(outputDir(),'.wicked-trash');
+const trashLog=()=>path.join(pathBase(),'trash.json');
+let trash=[];
+function loadTrash(){try{trash=JSON.parse(fs.readFileSync(trashLog(),'utf8'));if(!Array.isArray(trash))trash=[]}
+  catch{trash=[]}let changed=false;
+  trash=trash.filter(entry=>{if(entry&&fs.existsSync(entry.path))return true;changed=true;return false});
+  if(changed)saveTrash();return trash}
+function saveTrash(){try{fs.mkdirSync(path.dirname(trashLog()),{recursive:true});fs.writeFileSync(trashLog(),JSON.stringify(trash),'utf8')}catch(e){console.warn('Wicked trash catalog:',error(e))}}
+function trashSnapshot(){loadTrash();return trash.map(t=>({...t,ageDays:Math.max(0,Math.floor((Date.now()-(+t.deletedAt||0))/86400000))}))}
+function trashClip(id){const c=safeClip(id);loadTrash();try{fs.mkdirSync(trashDir(),{recursive:true})}
+  catch(e){throw Error('Could not prepare the recycle folder: '+error(e))}
+  const stamped=`${Date.now()}-${c.name}`,dest=path.join(trashDir(),stamped);
+  try{fs.copyFileSync(c.path,dest);fs.unlinkSync(c.path)}catch(e){try{if(fs.existsSync(dest))fs.unlinkSync(dest)}catch{}throw Error('Could not move the clip to Recently Deleted: '+error(e))}
+  const entry={id:String(c.id),name:c.name,path:dest,originalPath:c.path,deletedAt:Date.now(),size:fs.statSync(dest).size};
+  trash.unshift(entry);clips=clips.filter(x=>x!==c);saveTrash();write(catalogFile(),clips);send('library',listClips());send('trash',trashSnapshot());
+  // Purge favorites that pointed at the trashed clip so no stale cards return.
+  try{const favs=JSON.parse(fs.readFileSync(path.join(pathBase(),'favorites.json'),'utf8')||'[]');
+    if(Array.isArray(favs)&&favs.includes(c.id))fs.writeFileSync(path.join(pathBase(),'favorites.json'),JSON.stringify(favs.filter(x=>x!==c.id)),'utf8')
+  }catch{}
+  return trashSnapshot()}
+function restoreClip(id){loadTrash();const i=trash.findIndex(t=>String(t.id)===String(id));if(i<0)throw Error('That clip is no longer in Recently Deleted.');
+  const entry=trash[i];if(!fs.existsSync(entry.path)){trash.splice(i,1);saveTrash();throw Error('The deleted clip file is missing.')}
+  let dest=entry.originalPath||path.join(outputDir(),entry.name);
+  if(fs.existsSync(dest)){const ext=path.extname(dest),base=dest.slice(0,-ext.length);dest=`${base}-restored-${Date.now()}${ext}`}
+  try{fs.mkdirSync(path.dirname(dest),{recursive:true});fs.copyFileSync(entry.path,dest);fs.unlinkSync(entry.path)}
+  catch(e){throw Error('Could not restore the clip: '+error(e))}
+  trash.splice(i,1);saveTrash();const created=Date.now();
+  clips.unshift({id:String(Date.now()),name:path.basename(dest),path:dest,size:fs.statSync(dest).size,created,kind:dest.endsWith('.mp4')?'discord':'raw'});
+  write(catalogFile(),clips);send('library',listClips());send('trash',trashSnapshot());
+  return {clip:clips[0],trash:trashSnapshot()}}
+function purgeTrash(id){loadTrash();const i=id?trash.findIndex(t=>String(t.id)===String(id)):0;
+  if(i<0)throw Error('That clip is no longer in Recently Deleted.');
+  const [entry]=trash.splice(i,1);try{if(fs.existsSync(entry.path))fs.unlinkSync(entry.path)}catch{}
+  saveTrash();return trashSnapshot()}
+// On-demand read of the output folder and its subfolders. refreshLibrary() already reads
+// the same files every time the user opens the library, so this adds no watcher or polling.
+function storageStats(){const dir=outputDir();const groups={'Saved clips':0,'Discord exports':0,'Recently Deleted':0,'Segments & other':0};let files=0;
+  const walk=(d,depth)=>{if(depth>4)return;let entries=[];try{entries=fs.readdirSync(d,{withFileTypes:true})}catch{return}
+    for(const e of entries){const p=path.join(d,e.name);if(e.isDirectory()){walk(p,depth+1);continue}
+      if(!e.isFile())continue;let size=0;try{size=fs.statSync(p).size}catch{continue}
+      files++;
+      if(p.startsWith(trashDir()+path.sep))groups['Recently Deleted']+=size;
+      else if(/\.(webm|mkv|mp4)$/i.test(e.name))groups[/\.mp4$/i.test(e.name)?'Discord exports':'Saved clips']+=size;
+      else groups['Segments & other']+=size;
+    }};
+  walk(dir,0);
+  const total=Object.values(groups).reduce((a,b)=>a+b,0);
+  return {total,files,groups,freeMB:metrics().diskFreeMB}}
+// Copy the clip's H.264 Matroska source to the clipboard as PNG bytes via the bundled FFmpeg.
+// A short, bounded helper invocation only on explicit user action; no dependency added.
+async function copyClipImage(id){const c=safeClip(id),tmp=fs.mkdtempSync(path.join(os.tmpdir(),'wicked-copy-'));
+  try{const out=path.join(tmp,'clip.png');
+    await new Promise((resolve,reject)=>{const p=spawn(ffmpegPath(),['-hide_banner','-loglevel','error','-ss','1','-i',c.path,'-frames:v','1','-vf','scale=1280:-2','-y',out],{windowsHide:true});
+      const timer=setTimeout(()=>p.kill(),12000);let err='';p.stderr.on('data',b=>err=(err+b.toString()).slice(-800));
+      p.on('error',reject);p.on('close',code=>{clearTimeout(timer);if(code!==0)reject(Error(err||`FFmpeg exited ${code}`));else resolve()})});
+    // Electron 45 replaced clipboard.writeImage with the W3C ClipboardItem API.
+    const png=nativeImage.createFromPath(out).toPNG();
+    if(!png||!png.length)throw Error('FFmpeg produced an empty frame.');
+    await clipboard.write([new ClipboardItem({'image/png':new Blob([new Uint8Array(png)],{type:'image/png'})})]);
+    return {ok:true};
+  }finally{try{fs.rmSync(tmp,{recursive:true,force:true})}catch{}}}
 // Saved-clip retention. The rolling buffer prunes its own segments every 3 seconds, but
 // saved clips used to accumulate forever. Keep only the newest N (settings.maxClips,
 // 0 = unlimited). Sources actively feeding an export are never deleted, and pruning is
@@ -258,7 +327,8 @@ async function saveReplay(){
       const markers=bookmarks.filter(t=>t>=clipStart&&t<=now+2000).map(t=>({seconds:+Math.max(0,Math.min(seconds,(t-clipStart)/1000)).toFixed(1),label:'Bookmark'}));
       bookmarks=bookmarks.filter(t=>now-t<6*60000);
       const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:now,duration:seconds,kind:'original',markers});
-      notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);return item;
+      notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);
+      if(settings.soundAlerts)captureCommand({action:'chime'});return item;
     }catch(e){try{fs.unlinkSync(out)}catch{};notice('Replay save failed',error(e).slice(0,180));throw e}
     finally{try{fs.unlinkSync(manifest)}catch{}for(const p of paths)savedLocks.delete(p);saveTasks--;update();enforceRetention().catch(()=>{})}};
   // Do not block hotkey events or gameplay while another save is finishing.
@@ -390,19 +460,23 @@ async function runBatch(ids,mb,format,accurate){
   return {results,failed};
 }
 const captureRequests=new Map();let captureSequence=0;
-function reconfigureCapture(patch){
+function captureRequest(action,payload={},options={}){
   if(!captureWin||captureWin.isDestroyed())return Promise.reject(Error('Capture worker is not available.'));
   return new Promise((resolve,reject)=>{
     const id=String(++captureSequence);
-    const timer=setTimeout(()=>{captureRequests.delete(id);reject(Error('Capture update timed out. Check the recorder state.'))},30000);
-    captureRequests.set(id,{resolve,reject,timer});captureWin.webContents.send('capture-command',{action:'reconfigure',id,patch});
+    const timer=setTimeout(()=>{captureRequests.delete(id);reject(Error(options.timeoutMessage||'Capture update timed out. Check the recorder state.'))},options.timeout||30000);
+    captureRequests.set(id,{resolve,reject,timer,returnValue:!!options.returnValue});
+    captureWin.webContents.send('capture-command',{action,id,...payload});
   });
 }
+const reconfigureCapture=patch=>captureRequest('reconfigure',{patch});
+const micTest=deviceId=>captureRequest('mic-test',{deviceId},{returnValue:true,timeout:15000,timeoutMessage:'Microphone test timed out.'});
 ipcMain.on('capture-reconfigure-done',(event,response)=>{
   if(!captureWin||event.sender!==captureWin.webContents)return;
   const req=captureRequests.get(String(response?.id));if(!req)return;
   clearTimeout(req.timer);captureRequests.delete(String(response.id));
-  if(response.ok){update();req.resolve(state())}else req.reject(Error(response.error||'Capture settings could not be applied'));
+  if(response.ok){if(!req.returnValue)update();req.resolve(req.returnValue?response.value:state())}
+  else req.reject(Error(response.error||'Capture settings could not be applied'));
 });
 let updater=null;
 function startUpdates(){
@@ -421,7 +495,7 @@ function startUpdates(){
 app.whenReady().then(()=>{
   if(process.platform!=='win32')console.warn('Wicked Clips is intended for Windows; video capture/audio loopback needs Windows validation.');
   if(!app.requestSingleInstanceLock()){app.quit();return}
-  app.on('second-instance',()=>openWindow());settings=normalizeSettings(DEFAULT_SETTINGS,read(settingsFile(),{}));clips=read(catalogFile(),[]).filter(c=>c&&typeof c.path==='string');
+  app.on('second-instance',()=>openWindow());settings=normalizeSettings(DEFAULT_SETTINGS,read(settingsFile(),{}));clips=read(catalogFile(),[]).filter(c=>c&&typeof c.path==='string');loadTrash();
   setCaptureHandler();makeCaptureWindow();if(!process.argv.includes('--hidden'))makeWindow();
   session.defaultSession.setPermissionRequestHandler((contents,permission,callback)=>{
     // Only the bundled local capture view gets display / microphone permission.
@@ -497,6 +571,17 @@ ipcMain.handle('rename-clip',(_e,id,name)=>{
   return {id:c.id,name:c.name};
 });
 ipcMain.handle('delete-clip',async(_e,id)=>{const c=safeClip(id);const response=await dialog.showMessageBox(win,{message:'Delete this clip permanently?',detail:c.name,buttons:['Cancel','Delete'],defaultId:0,cancelId:0});if(response.response!==1)return false;fs.unlinkSync(c.path);clips=clips.filter(x=>x.id!==id);write(catalogFile(),clips);send('library',listClips());return true});
+// Recently Deleted is a recoverable middle ground between "remove from list" and
+// permanent delete. The file is moved into the output folder's hidden trash folder.
+ipcMain.handle('trash-clip',(_e,id)=>trashClip(id));
+ipcMain.handle('trash-list',()=>trashSnapshot());
+ipcMain.handle('trash-restore',(_e,id)=>restoreClip(id));
+ipcMain.handle('trash-delete',(_e,id)=>purgeTrash(id));
+ipcMain.handle('trash-empty',()=>{loadTrash();for(const t of trash.slice())purgeTrash(t.id);return trashSnapshot()});
+ipcMain.handle('storage-stats',()=>storageStats());
+ipcMain.handle('copy-clip-path',(_e,id)=>{clipboard.writeText(safeClip(id).path);return true});
+ipcMain.handle('copy-clip-image',(_e,id)=>copyClipImage(id));
+ipcMain.handle('mic-test',(_e,deviceId)=>micTest(deviceId));
 ipcMain.handle('choose-folder',async()=>{const p=await dialog.showOpenDialog(side?.isVisible()?side:win,{properties:['openDirectory','createDirectory']});return p.canceled?null:p.filePaths[0]});ipcMain.handle('open-folder',()=>shell.openPath(outputDir()));
 ipcMain.handle('side',()=>toggleSide());ipcMain.handle('side-hide',()=>slide(false));ipcMain.handle('toggle-capture',()=>{requestCaptureToggle();return true});ipcMain.handle('window',(_e,action)=>{if(action==='minimize')win.minimize();else if(action==='hide'){const target=win;win=null;target.destroy()}else if(action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();else if(action==='show')openWindow();else if(action==='library')openWindow('library');else if(action==='settings')openWindow('settings')});
 ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev'});

@@ -201,6 +201,44 @@ async function waitForFile(before, timeoutMs = 30000) {
     if (keptNames.includes('seed_1.mkv')) fail('Retention did not evict the next-oldest clip after save');
     log(`retention after save: kept ${keptNames.length}, newest=${path.basename(clip)}`);
 
+    // Recently Deleted + Restore: move a seeded clip to the bin, confirm both views
+    // change, then restore it. No file should be lost by the round trip.
+    const trashRoundTrip = await ev(`(async()=>{
+      const list=await window.wicked.clips();const victim=list.find(c=>/^seed_/.test(c.name));
+      if(!victim)return 'ERR:no seeded clip';
+      const before=list.length;await window.wicked.trashClip(victim.id);
+      const during=(await window.wicked.clips()).length;const bin=(await window.wicked.trashList()).length;
+      if(during!==before-1||bin!==1)return 'ERR:trash counts '+before+'/'+during+'/'+bin;
+      await window.wicked.trashRestore(victim.id);
+      const after=(await window.wicked.clips()).length;const empty=(await window.wicked.trashList()).length;
+      return after===before&&empty===0?'OK':'ERR:restore counts '+after+'/'+empty;
+    })()`);
+    log(`recently deleted: ${trashRoundTrip}`);
+    if (trashRoundTrip !== 'OK') fail(trashRoundTrip);
+
+    const storage = JSON.parse(await ev('window.wicked.storageStats().then(s=>JSON.stringify(s))'));
+    log(`storage: total=${storage.total} files=${storage.files} groups=${Object.keys(storage.groups||{}).length}`);
+    if (!storage.groups || !('Saved clips' in storage.groups) || !('Recently Deleted' in storage.groups) || !(storage.total > 0)) fail('Storage breakdown is incomplete');
+
+    const clipBridge = await ev(`(async()=>{
+      const list=await window.wicked.clips();const real=list.find(c=>/^Wicked_/.test(c.name));const id=real?.id;if(!id)return 'ERR:no real clip';
+      try{if(!await window.wicked.copyClipPath(id))return 'ERR:copy path';const img=await window.wicked.copyClipImage(id);if(!img?.ok)return 'ERR:copy image';}catch(e){return 'ERR:'+e.message}
+      return 'OK';
+    })()`);
+    log(`clipboard: ${clipBridge}`);
+    if (clipBridge !== 'OK') fail(clipBridge);
+
+    const soundToggle = await ev(`window.wicked.settings({soundAlerts:false}).then(s=>s.settings.soundAlerts===false?window.wicked.settings({soundAlerts:true}).then(r=>r.settings.soundAlerts===true?'OK':'ERR:not restored'):'ERR:not disabled')`);
+    if (soundToggle !== 'OK') fail(soundToggle);
+    const newUi = JSON.parse(await ev(`JSON.stringify({
+      trash:!!document.getElementById('trashList'),storage:!!document.getElementById('storageList'),
+      copyImage:!!document.getElementById('copyImage'),copyLink:!!document.getElementById('copyLink'),
+      mic:!!document.getElementById('micTestBtn'),sound:!!document.getElementById('soundAlerts'),
+      relative:!!(document.querySelector('.clip-row .clip-info small')?.textContent||'').match(/ago|just now/i)
+    })`));
+    log(`new ui: trash=${newUi.trash} storage=${newUi.storage} clipboard=${newUi.copyImage && newUi.copyLink} mic=${newUi.mic} sound=${newUi.sound} relative=${newUi.relative}`);
+    if (!newUi.trash || !newUi.storage || !newUi.copyImage || !newUi.copyLink || !newUi.mic || !newUi.sound || !newUi.relative) fail('One or more new UI surfaces are missing');
+
     const decode = runFfmpeg(['-v', 'error', '-i', clip, '-f', 'null', '-']);
     const video = runFfmpeg(['-hide_banner', '-i', clip]).out.split(/\r?\n/).find(l => /Video:/.test(l)) || '';
     log(`decode: ${decode.code === 0 ? 'OK' : 'FAIL'} | ${video.trim().slice(0, 110)}`);
@@ -213,6 +251,12 @@ async function waitForFile(before, timeoutMs = 30000) {
 
     await ev('window.wicked.toggleCapture()');
     await sleep(800);
+
+    // Mic test is device-dependent: accept a real reading or a clear device error,
+    // but never an exception/hang in the bridge itself.
+    const mic = await ev(`window.wicked.micTest(null).then(r=>'OK:'+JSON.stringify(r)).catch(e=>'ERR:'+e.message)`);
+    log(`mic test: ${String(mic).slice(0, 120)}`);
+    if (!/^(OK:|ERR:)/.test(String(mic))) fail('Microphone test bridge did not settle');
 
     const appErrors = logs.split(/\r?\n/).filter(l => /Error|exception|Unhandled|net::ERR_|EACCES|EPIPE/i.test(l) && !/APP EXIT 0/.test(l));
     log(`errors: app=${appErrors.length} renderer=${exceptions.length} console=${consoleErrors.length}`);

@@ -90,5 +90,29 @@ async function reconfigure({id,patch}){try{state=await window.wicked.state();con
    if(active&&modified)await stop();const next={...changes};for(const k of captureKeys)if(!changed(k))delete next[k];await window.wicked.settings(next);if(active&&modified){await start();if(!recorder)throw Error('Replay could not restart with the new settings.')}
    window.wicked.completeReconfigure({id,ok:true});
  }catch(e){window.wicked.completeReconfigure({id,ok:false,error:error(e)})}}
-window.wicked.on('capture-command',async msg=>{try{if(msg?.action==='start')await start();else if(msg?.action==='toggle')await toggle();else if(msg?.action==='reconfigure')await reconfigure(msg);else if(msg?.action==='restart'){await stop();await start()}}catch(e){window.wicked.captureWarning(error(e))}});
+// Short confirmation tone played only when a clip is saved. The worker stays alive anyway,
+// so this needs no extra process or persistent AudioContext, and still sounds when the
+// dashboard window is closed and the save came from a global hotkey.
+async function chime(){let ctx=null;
+  try{const Ctx=window.AudioContext||window.webkitAudioContext;if(!Ctx)return;
+    ctx=new Ctx();await ctx.resume();const t=ctx.currentTime;
+    for(const [hz,at] of [[880,0],[1320,0.085]]){const osc=ctx.createOscillator(),gain=ctx.createGain();osc.type='sine';osc.frequency.value=hz;gain.gain.setValueAtTime(0.0001,t+at);gain.gain.exponentialRampToValueAtTime(0.11,t+at+0.012);gain.gain.exponentialRampToValueAtTime(0.0001,t+at+0.14);osc.connect(gain).connect(ctx.destination);osc.start(t+at);osc.stop(t+at+0.15)}
+    setTimeout(()=>{try{ctx.close()}catch{}},500);
+  }catch(e){/* audio is a convenience; never break a save because of it */}}
+// Microphone level check runs in this already-permissioned, always-on worker. The stream and
+// AudioContext are stopped in finally, so idle cost returns to exactly zero afterwards.
+async function micTest({id,deviceId}){let input=null,ctx=null;
+  try{const opts={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+    if(deviceId&&deviceId!=='default')opts.deviceId={exact:deviceId};
+    try{input=await navigator.mediaDevices.getUserMedia({audio:opts})}
+    catch(e){if(!opts.deviceId)throw e;delete opts.deviceId;input=await navigator.mediaDevices.getUserMedia({audio:opts})}
+    const Ctx=window.AudioContext||window.webkitAudioContext;if(!Ctx)throw Error('Web Audio is unavailable.');
+    ctx=new Ctx();await ctx.resume();const analyser=ctx.createAnalyser();analyser.fftSize=1024;
+    ctx.createMediaStreamSource(input).connect(analyser);
+    const data=new Uint8Array(analyser.fftSize),until=performance.now()+2200;let peak=0;
+    while(performance.now()<until){analyser.getByteTimeDomainData(data);for(let i=0;i<data.length;i++)peak=Math.max(peak,Math.abs(data[i]-128)/128);await new Promise(r=>setTimeout(r,40))}
+    window.wicked.completeReconfigure({id,ok:true,value:{peak:+peak.toFixed(3),ok:peak>0.02}});
+  }catch(e){window.wicked.completeReconfigure({id,ok:false,error:error(e)})}
+  finally{if(input)input.getTracks().forEach(t=>t.stop());if(ctx)try{await ctx.close()}catch{}}}
+window.wicked.on('capture-command',async msg=>{try{if(msg?.action==='start')await start();else if(msg?.action==='toggle')await toggle();else if(msg?.action==='reconfigure')await reconfigure(msg);else if(msg?.action==='chime')await chime();else if(msg?.action==='mic-test')await micTest(msg);else if(msg?.action==='restart'){await stop();await start()}}catch(e){window.wicked.captureWarning(error(e))}});
 (async()=>{state=await window.wicked.state();if(state.settings.autoStart)await start()})().catch(e=>window.wicked.captureWarning(error(e)));

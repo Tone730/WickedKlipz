@@ -480,3 +480,66 @@ All QA checks passed. This build was reinstalled to
 `C:\Program Files\Wicked Clips` and verified end-to-end, then mirrored to both
 safepoints (`C:\Users\Wick\AeroClips-RE` and
 `C:\Users\Wick\WickedClips-SAFEPOINT`).
+
+## Medal-inspired usability additions (commit PENDING)
+
+Every prior feature and fix is retained. This pass adds only the six low-risk
+items explicitly approved after the Medal 44.9.3 audit:
+
+- **Recently Deleted + Restore** — a new Trash tab. Deleting from the library
+  moves the clip file into a hidden `.wicked-trash` folder with a small catalog,
+  so **Restore** and **Delete forever** are explicit actions. Empty Trash is a
+  one-click purge. The old permanent-delete action remains available as
+  **Delete Forever** in the library. Startup self-heals stale catalog entries.
+- **Storage breakdown** — a read-only, on-demand snapshot of the clip folder
+  grouped into Saved clips, Discord exports, Recently Deleted and Segments &
+  other, with total/files/free-space. No watcher, poll or background scan.
+- **Clipboard copy for still image and link** — Copy Image extracts a single
+  1280px-wide PNG frame with the bundled FFmpeg and writes it to the system
+  clipboard; Copy Link copies the local `file://` URL (with a clipboard-API
+  fallback to the file path). Both run only on click.
+- **Sound alert on save** — a short two-tone chime played by the already-running
+  capture worker when a clip save completes, including saves triggered by a
+  global hotkey while the dashboard is closed. Toggle: Settings → Save sound.
+- **Microphone test** — Settings → Test Microphone measures input level for
+  2.2 seconds in the permissioned capture worker and reports a peak percentage;
+  the stream and AudioContext are always torn down afterwards.
+- **Relative timestamps** — library rows, hero text and clip details now show
+  "just now / 5m ago / 3h ago / 2d ago", falling back to a calendar date after
+  a week. No ticking timer is added; labels refresh when the library repaints.
+
+Technical notes:
+
+- Electron 45 removed `clipboard.writeImage`; the still-image copy uses the
+  current `clipboard.write([new ClipboardItem({ 'image/png': Blob })])` API.
+  The hidden capture worker also gets `autoplay-policy=no-user-gesture-required`
+  so the save chime can sound without a click in that window.
+- No new runtime dependencies, no global input hook, no in-video overlay, no
+  autostart/services/tasks and no new idle timers. `tools/verify.js` includes
+  explicit static guards for all six additions and for the absence of a storage
+  polling interval.
+
+### Verification
+
+- `node --check` on all changed app sources: OK.
+- `npm run verify`: all guards OK, including six new addition guards.
+- `npm run pack` and `npm run dist`: OK (Electron 45.2.3, electron-builder
+  26.18.0, ASAR integrity resource updated, no code signing as no EV cert).
+- Packaged build `npm run smoke`: `SMOKE PASS`, including a full 1920x1080
+  H.264 MKV capture/decode, trash→restore round trip, storage stats, clipboard
+  image/path, relative timestamps, settings toggle, mic test, 0 dropped frames,
+  0 restarts and 0 app/renderer/console errors.
+- Elevated NSIS reinstall (exit 0); installed ASAR byte-identical to built ASAR.
+  Installed build `npm run smoke`: `SMOKE PASS` with the same coverage and 0
+  errors.
+- Desktop shortcut `C:\Users\Public\Desktop\Wicked Clips.lnk` launched
+  "Wicked Clips - Capture Studio"; all Wicked/ffmpeg processes were cleaned up.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `6945179ae48b8f832b9d75a7a998a47c6cc4dbfe1cf84722ab1cacebb4641a22` |
+| `dist/win-unpacked/resources/app.asar` | `e2e82d32c914d993905610f4395bf92103756078c52c39fb07e0ec6d890981df` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `9bf0358ab63cf69714424837f7cfde7221c8eddc6aa87b5d5449767315e219af` |
+
+Pending: mirror this build into both safepoints after the commit hash is
+recorded below.

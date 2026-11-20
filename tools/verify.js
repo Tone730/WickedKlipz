@@ -126,6 +126,21 @@ for (const [label, ok] of [['Library search/sort', librarySearch], ['Favorite hy
   if (!ok) process.exitCode = 1;
 }
 
+// Medal-inspired usability pass: recoverable delete, on-demand storage breakdown,
+// clipboard stills/links, save chime, mic test and relative timestamps. All of these
+// must stay event-driven — no new watcher, interval or background scan.
+const preloadSrc = fs.readFileSync(path.join(working, 'preload.js'), 'utf8');
+const trash = /ipcMain\.handle\('trash-clip'/.test(mainSrc) && /ipcMain\.handle\('trash-restore'/.test(mainSrc) && /ipcMain\.handle\('trash-empty'/.test(mainSrc) && /call\('trash-clip'/.test(preloadSrc) && /id="trashList"/.test(indexSrc) && /function refreshTrash/.test(rendererSrc) && /data-tab="trash"/.test(indexSrc);
+const storage = /ipcMain\.handle\('storage-stats'/.test(mainSrc) && /function storageStats/.test(mainSrc) && /id="storageList"/.test(indexSrc) && /function refreshStorage/.test(rendererSrc) && !/setInterval\([^)]*storage/i.test(mainSrc + rendererSrc);
+const clipboard = /ipcMain\.handle\('copy-clip-image'/.test(mainSrc) && /call\('copy-clip-image'/.test(preloadSrc) && /id="copyImage"/.test(indexSrc) && /function copyClipImage/.test(rendererSrc) && /id="copyLink"/.test(indexSrc) && /function copyClipLink/.test(rendererSrc);
+const saveSound = /soundAlerts:true/.test(utilsSrc) && /'soundAlerts'/.test(utilsSrc) && /settings\.soundAlerts/.test(mainSrc) && /action==='chime'/.test(captureSrc) && /id="soundAlerts"/.test(indexSrc) && /soundAlerts:\$\('soundAlerts'\)/.test(rendererSrc);
+const micTest = /ipcMain\.handle\('mic-test'/.test(mainSrc) && /action==='mic-test'/.test(captureSrc) && /call\('mic-test'/.test(preloadSrc) && /id="micTestBtn"/.test(indexSrc) && /function testMic/.test(rendererSrc);
+const relativeTime = /function relative\(/.test(rendererSrc) && /relative\(clip\.created\)/.test(rendererSrc) && /relative\(c\.created\)/.test(rendererSrc);
+for (const [label, ok] of [['Recently Deleted', trash], ['Storage breakdown', storage], ['Clipboard image/link', clipboard], ['Save sound', saveSound], ['Microphone test', micTest], ['Relative timestamps', relativeTime]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
 const indexHtml = indexSrc;
 const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');

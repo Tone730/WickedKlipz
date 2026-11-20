@@ -3,7 +3,7 @@ const DURATIONS=Object.freeze([15,30,60,120,300]);
 const DEFAULT_SETTINGS=Object.freeze({
   duration:60,discordMB:24,clipHotkey:'CommandOrControl+Shift+S',durationHotkey:'CommandOrControl+Shift+D',bufferHotkey:'CommandOrControl+Shift+R',overlayHotkey:'Alt+Z',bookmarkHotkey:'CommandOrControl+Shift+B',
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:60,quality:'balanced',resolution:'1080p',
-  notifications:true,toastOverlay:true,launchAtLogin:false,autoStart:true,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
+  notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,autoStart:true,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
 // applying a preset goes through the same coordinated restart path as a manual change.
@@ -21,7 +21,7 @@ function normalizeSettings(current,patch={}){
   // 0 = keep every clip (unlimited). Otherwise keep the newest N and prune the rest.
   if('maxClips'in patch&&Number.isFinite(+patch.maxClips))out.maxClips=Math.min(1000,Math.max(0,Math.floor(+patch.maxClips)));
   for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
-  for(const key of ['notifications','toastOverlay','launchAtLogin','autoStart'])if(key in patch)out[key]=!!patch[key];
+  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart'])if(key in patch)out[key]=!!patch[key];
   if('audioMode'in patch&&['none','system','mic','both'].includes(patch.audioMode))out.audioMode=patch.audioMode;
   if('audioDeviceId'in patch&&typeof patch.audioDeviceId==='string'&&patch.audioDeviceId.length<512)out.audioDeviceId=patch.audioDeviceId;
   if('captureMode'in patch&&['desktop','game'].includes(patch.captureMode))out.captureMode=patch.captureMode;

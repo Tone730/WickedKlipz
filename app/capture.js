@@ -117,8 +117,22 @@ async function micTest({id}={}){let input=null,ctx=null;
     window.wicked.completeReconfigure({id,ok:true,value:{peak:+peak.toFixed(3),ok:peak>0.02}});
   }catch(e){window.wicked.completeReconfigure({id,ok:false,error:error(e)})}
   finally{if(input)input.getTracks().forEach(t=>t.stop());if(ctx)try{await ctx.close()}catch{}}}
-window.wicked.on('capture-command',async msg=>{try{if(msg?.action==='start')await start();else if(msg?.action==='toggle')await toggle();else if(msg?.action==='reconfigure')await reconfigure(msg);else if(msg?.action==='chime')await chime();else if(msg?.action==='mic-test')await micTest(msg);else if(msg?.action==='restart'){await stop();await start()}}catch(e){window.wicked.captureWarning(error(e))}});
+async function runCommand(msg){
+  if(msg?.action==='start')await start();
+  else if(msg?.action==='toggle')await toggle();
+  else if(msg?.action==='reconfigure')await reconfigure(msg);
+  else if(msg?.action==='chime')await chime();
+  else if(msg?.action==='mic-test')await micTest(msg);
+  else if(msg?.action==='restart'){await stop();await start()}
+}
+// Electron does not await async IPC listeners. Without a chain, a reconfigure and a
+// toggle (or several replayed queued commands) could interleave inside stop()/start()
+// and silently drop one another. Every command now runs to completion in arrival order.
+let commandQueue=Promise.resolve();
+window.wicked.on('capture-command',msg=>{
+  commandQueue=commandQueue.then(()=>runCommand(msg)).catch(e=>window.wicked.captureWarning(error(e)));
+});
 // Announce readiness only now that the command listener exists; main replays anything
 // that was queued while capture.html was still loading.
 try{window.wicked.captureReady()}catch{}
-(async()=>{state=await window.wicked.state();if(state.settings.autoStart)await start()})().catch(e=>window.wicked.captureWarning(error(e)));
+commandQueue=commandQueue.then(async()=>{state=await window.wicked.state();if(state.settings.autoStart)await start()}).catch(e=>window.wicked.captureWarning(error(e)));

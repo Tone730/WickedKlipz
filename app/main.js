@@ -45,7 +45,7 @@ function verifyFFmpeg(){const bin=ffmpegPath();if(!bin||!fs.existsSync(bin))thro
 let settings={...DEFAULT_SETTINGS},clips=[],win=null,captureWin=null,captureReady=false,side=null,toast=null,tray=null,shouldQuit=false;
 // The screenshot selector is a short-lived, full-display window fed by one frozen frame.
 // It never opens a live capture stream and never installs a global input hook.
-let screenshotWin=null,screenshotFrame=null,screenshotBusy=false;
+let screenshotWin=null,screenshotFrame=null,screenshotBusy=false,screenshotCommitting=false;
 // Fire-and-forget capture commands issued before the hidden worker has finished loading
 // are queued here and flushed when it announces capture-ready. Without this, an early
 // preset click or Save Replay from the tray is delivered to a document with no listener.
@@ -88,14 +88,20 @@ function allowRestart(){const now=Date.now();restartLog=restartLog.filter(t=>now
 function rejectPendingCaptures(reason){for(const [id,req] of captureRequests){clearTimeout(req.timer);try{req.reject(Error(reason))}catch{}}captureRequests.clear()}
 function restartCaptureWorker(reason,wasRecording){
   // Destroy the dead renderer before rebuilding. Leaving it registered leaked a
-  // BrowserWindow per crash, and after the restart limit sendCapture() kept writing
+  // BrowserWindow per crash, and after the restart limit dispatchCapture() kept writing
   // into a corpse so toggle/save silently did nothing.
   const old=captureWin;captureWin=null;captureReady=false;pendingCaptureCommands.length=0;
   if(old&&!old.isDestroyed())try{old.destroy()}catch{}
-  if(!allowRestart()){notice('Capture is unstable',`${reason} Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.`);return}
+  if(!allowRestart()){
+    // Fail in-flight requests immediately and stop the encoder before bailing out.
+    // Returning first left every captureRequest pending until its own timeout and
+    // left no worker at all for later commands.
+    rejectPendingCaptures('Capture worker was restarted.');try{recordStop()}catch{};
+    notice('Capture is unstable',`${reason} Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.`);return;
+  }
   lastCrashReason=reason;notice('Capture restarting',`${reason} Rebuilding the capture worker automatically…`,false);
   rejectPendingCaptures('Capture worker was restarted.');try{recordStop()}catch{};
-  setTimeout(()=>{try{makeCaptureWindow();if(wasRecording)setTimeout(()=>{try{sendCapture({action:'start'})}catch(e){notice('Capture restart failed',error(e))}},700);update()}catch(e){notice('Capture restart failed',error(e))}},600)
+  setTimeout(()=>{try{makeCaptureWindow();if(wasRecording)setTimeout(()=>{try{dispatchCapture({action:'start'})}catch(e){notice('Capture restart failed',error(e))}},700);update()}catch(e){notice('Capture restart failed',error(e))}},600)
 }
 function makeCaptureWindow(){
   captureReady=false;
@@ -109,7 +115,6 @@ function dispatchCapture(data){
   if(!captureReady){pendingCaptureCommands.push(data);return}
   captureWin.webContents.send('capture-command',data);
 }
-function sendCapture(data){dispatchCapture(data)}
 function openWindow(tab){if(!win||win.isDestroyed())makeWindow();win.show();win.focus();if(tab){if(win.webContents.isLoading())win.webContents.once('did-finish-load',()=>win?.webContents.send('show-tab',tab));else win.webContents.send('show-tab',tab)}}
 function sideBounds(open){const d=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()),r=d.workArea;return {x:Math.round(r.x+r.width-(open?397:0)),y:Math.round(r.y+20),width:386,height:Math.min(812,r.height-40)}}
 function makeSide(){side=new BrowserWindow({...sideBounds(false),frame:false,transparent:true,resizable:false,show:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#00000000',icon:icon(),webPreferences:{preload:path.join(__dirname,'preload.js'),nodeIntegration:false,contextIsolation:true,sandbox:false,backgroundThrottling:false}});side.loadFile('overlay.html');side.setContentProtection(true);side.on('closed',()=>side=null);side.webContents.on('did-finish-load',update)}
@@ -122,7 +127,7 @@ function toggleSide(){if(side&&!side.isDestroyed()&&side.isVisible())slide(false
 // exists, then show a frameless window over that display with the frozen frame as a backdrop.
 // Cropping happens in main from the original nativeImage, so region coordinates stay exact.
 function closeScreenshot(){
-  const old=screenshotWin;screenshotWin=null;screenshotFrame=null;screenshotBusy=false;
+  const old=screenshotWin;screenshotWin=null;screenshotFrame=null;screenshotBusy=false;screenshotCommitting=false;
   if(old&&!old.isDestroyed())try{old.destroy()}catch{}
 }
 async function captureScreenshotFrame(){
@@ -151,7 +156,7 @@ async function openScreenshot(){
     current.setContentProtection(true);
     current.loadFile('screenshot.html');
     current.on('closed',()=>{if(screenshotWin===current){screenshotWin=null;screenshotFrame=null;screenshotBusy=false}});
-    current.on('blur',()=>{if(screenshotWin===current)closeScreenshot()});
+    current.on('blur',()=>{if(screenshotWin===current&&!screenshotCommitting)closeScreenshot()});
     current.webContents.on('did-fail-load',(_e,code,description)=>{if(screenshotWin===current){notice('Screenshot failed',description||`Loader error ${code}`);closeScreenshot()}});
     current.webContents.on('render-process-gone',()=>{if(screenshotWin===current){notice('Screenshot failed','The selector window closed unexpectedly.');closeScreenshot()}});
   }catch(e){
@@ -193,7 +198,7 @@ function showToast(title,body){const r=screen.getPrimaryDisplay().workArea;const
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>{if(toast&&!toast.isDestroyed())toast.hide()},3400)}
 function keys(){globalShortcut.unregisterAll();const targets=[['clipHotkey','Save clip',()=>saveReplay().catch(e=>notice('Clip failed',error(e)))],['durationHotkey','Change duration',cycleDuration],['bufferHotkey','Start/stop',()=>requestCaptureToggle()],['overlayHotkey','Side panel',toggleSide],['bookmarkHotkey','Bookmark moment',addBookmark]],seen=new Set(),statuses={};
   for(const [prop,name,handler] of targets){const key=settings[prop];if(!validateHotkey(key)){statuses[name]='Invalid accelerator';continue}if(seen.has(key.toLowerCase())){statuses[name]='Already assigned';continue}seen.add(key.toLowerCase());try{statuses[name]=globalShortcut.register(key,handler)?'Active':'Reserved by Windows or another app'}catch(e){statuses[name]=error(e)}}hotkeyStatuses=statuses;update()}
-function requestCaptureToggle(){try{sendCapture({action:'toggle'})}catch(e){notice('Capture control failed',error(e))}}
+function requestCaptureToggle(){try{dispatchCapture({action:'toggle'})}catch(e){notice('Capture control failed',error(e))}}
 function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settings.duration=DURATIONS[(index+1)%DURATIONS.length];write(settingsFile(),settings);update();notice('Replay length changed',fmt(settings.duration),false)}
 // Bookmarks are stored as absolute timestamps while the rolling buffer runs. When a clip is
 // saved they are converted to seconds inside that clip, so a marker always lands on the moment
@@ -223,14 +228,28 @@ function recordDir(){const base=path.join(pathBase(),'buffer');fs.mkdirSync(base
 // an encoder crash or an auto-restart used to strand that folder forever — several hundred
 // MB each at normal bitrates. Delete it only after FFmpeg has closed it AND every save
 // still reading its segments has released its hold, so in-flight clips are never truncated.
-const activeSaveDirs=new Map(),pendingDirCleanup=new Set(),removingDirs=new Set();
-function holdSaveDir(dir){if(dir)activeSaveDirs.set(dir,(activeSaveDirs.get(dir)||0)+1)}
+const activeSaveDirs=new Map(),pendingDirCleanup=new Set(),removingDirs=new Map();
+function holdSaveDir(dir){
+  if(!dir)return;
+  activeSaveDirs.set(dir,(activeSaveDirs.get(dir)||0)+1);
+  // If an encoder-close cleanup already started, abort it before it can delete
+  // segments a newly queued save is about to read. The aborted removal's finally
+  // block re-arms cleanup once this hold is released.
+  const removing=removingDirs.get(dir);
+  if(removing)removing.abort();
+}
 function cleanupSessionDir(dir){
   if(!dir)return;
   if((activeSaveDirs.get(dir)||0)>0){pendingDirCleanup.add(dir);return}
   if(removingDirs.has(dir))return;
-  removingDirs.add(dir);
-  fs.promises.rm(dir,{recursive:true,force:true}).catch(()=>{}).finally(()=>{removingDirs.delete(dir);pendingDirCleanup.delete(dir)});
+  const controller=new AbortController();removingDirs.set(dir,controller);
+  fs.promises.rm(dir,{recursive:true,force:true,signal:controller.signal}).catch(()=>{}).finally(()=>{
+    if(removingDirs.get(dir)===controller)removingDirs.delete(dir);
+    if(controller.signal.aborted){
+      if((activeSaveDirs.get(dir)||0)>0)pendingDirCleanup.add(dir);
+      else cleanupSessionDir(dir);
+    }else pendingDirCleanup.delete(dir);
+  });
 }
 function releaseSaveDir(dir){
   if(!dir)return;
@@ -240,9 +259,9 @@ function releaseSaveDir(dir){
 }
 async function recordStart(container='webm'){
   if(engine)throw Error('Replay is already starting or active.');verifyFFmpeg();
-  const dir=path.join(recordDir(),`session_${Date.now()}`);fs.mkdirSync(dir,{recursive:true});
   const useNative=nativeAudioAvailable()&&['system','both'].includes(settings.audioMode);
   if(!useNative&&settings.audioDeviceId!=='default'&&['system','both'].includes(settings.audioMode))throw Error('Selected output needs WickedAudio.exe. Build the Windows native audio helper first or choose Windows default.');
+  const dir=path.join(recordDir(),`session_${Date.now()}`);fs.mkdirSync(dir,{recursive:true});
   backend=useNative?'wasapi-device':'electron-default';
   const inputFormat=container==='mp4'?'mp4':container==='matroska'?'matroska':'webm';
   const args=['-hide_banner','-loglevel','warning','-fflags','+genpts','-f',inputFormat,'-i','pipe:0'];
@@ -256,12 +275,15 @@ async function recordStart(container='webm'){
   const child=spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true});
   const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,bytesDropped:0,overloaded:false,container};engine=ctx;
   child.stderr.on('data',b=>{ctx.stderr=(ctx.stderr+b.toString()).slice(-3000)});
-  child.on('error',e=>{ctx.alive=false;recording=false;audioActive=false;notice('Capture engine failed',error(e));if(engine===ctx)engine=null;update()});
-  child.on('close',code=>{ctx.alive=false;recording=false;audioActive=false;if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();if(engine===ctx)engine=null;cleanupSessionDir(ctx.dir);
+  // A stopped/reconfigured engine can close after its replacement is already live.
+  // Only the current engine may clear the global recording flags, otherwise the
+  // slow close of an old FFmpeg process silently turns a healthy replay buffer off.
+  child.on('error',e=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}notice('Capture engine failed',error(e));update()});
+  child.on('close',code=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);
     if(!ctx.stopping&&code!==0&&!shouldQuit){
       const why=(ctx.stderr.trim().split(/\r?\n/).pop()||`FFmpeg returned ${code}.`).slice(0,160);
       notice('Encoder restarting',why+' Rebuilding the replay buffer…',false);lastCrashReason=why;
-      if(allowRestart())setTimeout(()=>{try{sendCapture({action:'restart'});update()}catch(e){notice('Encoder restart failed',error(e))}},700);
+      if(allowRestart())setTimeout(()=>{try{dispatchCapture({action:'restart'});update()}catch(e){notice('Encoder restart failed',error(e))}},700);
       else notice('Capture is unstable','Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.');
     }
     update()});
@@ -279,7 +301,15 @@ function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive)re
   // Zero-copy view: the IPC ArrayBuffer is written straight to FFmpeg without an extra alloc/copy.
   const buf=ArrayBuffer.isView(data)?Buffer.from(data.buffer,data.byteOffset,data.byteLength):data instanceof ArrayBuffer?Buffer.from(data):Buffer.from(data);
   if(!buf.length)return;
-  if(ctx.child.stdin.writableLength>16*1048576){if(!ctx.overloaded){ctx.overloaded=true;notice('Capture overloaded','The encoder is falling behind. Lower the resolution or quality, then restart the replay buffer.')}try{ctx.child.stdin.end()}catch{}return}
+  if(ctx.child.stdin.writableLength>16*1048576){
+    if(!ctx.overloaded){
+      ctx.overloaded=true;ctx.stopping=true;
+      notice('Capture overloaded','The encoder is falling behind. Rebuilding the replay buffer — lower the resolution or quality if it keeps happening.');
+      try{dispatchCapture({action:'restart'})}catch(e){notice('Capture restart failed',error(e))}
+    }
+    try{ctx.child.stdin.end()}catch{}
+    return;
+  }
   try{ctx.child.stdin.write(buf)}catch(e){console.warn('Chunk write failed:',error(e))}}
 function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');recording=true;liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();const actual=captureHealth.width&&captureHealth.height?`${captureHealth.width}×${captureHealth.height}`:settings.resolution;notice('Instant replay is live',`${settings.fps} FPS • ${actual} • up to 5m rolling buffer`,false);return true}
 async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;recording=false;audioActive=false;engine=null;try{ctx.audioChild?.kill()}catch{};try{ctx.child.stdio[3]?.end()}catch{};try{ctx.child.stdin.end()}catch{}update();return true}
@@ -427,11 +457,18 @@ async function saveReplay(){
   // than a clear warning, and the rolling buffer keeps recording meanwhile.
   const target=path.join(outputDir(),'.space-probe');const free=freeBytes(target);
   if(free!==null&&free<512*1048576)throw Error('Less than 512 MB free in the clip folder. Free some space, then save again.');
-  const segments=selectSegments(listSegments(ctx.dir),settings.duration,Date.now(),true);if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
+  // Freeze the replay window at request time. The job may wait behind another save; using
+  // its execution time would pull in later segments and misattribute bookmarks.
+  const requestedAt=Date.now();
+  const segments=selectSegments(listSegments(ctx.dir),settings.duration,requestedAt,true);if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
   const wanted=settings.duration;saveTasks++;update();notice('Replay captured',`Saving up to ${fmt(wanted)} in the background…`,false);
   const ext=ctx.container==='webm'?'webm':'mkv',muxer=ctx.container==='webm'?'webm':'matroska';
-  const job=async()=>{let paths=[];holdSaveDir(ctx.dir);const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Wicked_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
-    try{paths=selectSegments(listSegments(ctx.dir),wanted,Date.now(),!!engine).map(x=>x.path);if(!paths.length)throw Error('No complete replay segments yet. Try saving again in a few seconds.');for(const p of paths)savedLocks.add(p);fs.writeFileSync(manifest,concatListContent(paths),'utf8');
+  // Hold the session before queueing. If the hold is only taken inside the job, a
+  // reconfigure/stop between queueing and execution can delete the segment dir
+  // while the queued save is still waiting its turn.
+  holdSaveDir(ctx.dir);
+  const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Wicked_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
+    try{paths=selectSegments(listSegments(ctx.dir),wanted,requestedAt,!!engine).map(x=>x.path);if(!paths.length)throw Error('No complete replay segments yet. Try saving again in a few seconds.');for(const p of paths)savedLocks.add(p);fs.writeFileSync(manifest,concatListContent(paths),'utf8');
       // Fast stream copy. A few seconds of segment-boundary tolerance may remain; never re-encode gameplay while capturing.
       await ffmpeg(['-y','-f','concat','-safe','0','-i',manifest,'-map','0:v:0','-map','0:a?','-c','copy','-f',muxer,out]);
       if(!fs.existsSync(out)||fs.statSync(out).size<1500)throw Error('Replay result is empty');
@@ -442,11 +479,11 @@ async function saveReplay(){
         if(fs.existsSync(trimmed)&&fs.statSync(trimmed).size>1500){fs.unlinkSync(out);fs.renameSync(trimmed,out)}
       }catch(e){console.warn('Wicked Clips: unable to trim exactly to replay length:',error(e))}finally{try{fs.unlinkSync(trimmed)}catch{}}}
       const seconds=Math.min(wanted,measured)||Math.min(wanted,Math.max(1,Math.round((Date.now()-ctx.started)/1000)));
-      // Convert any bookmarks pressed during this replay window into clip-relative markers.
-      const clipStart=Date.now()-seconds*1000,now=Date.now();
-      const markers=bookmarks.filter(t=>t>=clipStart&&t<=now+2000).map(t=>({seconds:+Math.max(0,Math.min(seconds,(t-clipStart)/1000)).toFixed(1),label:'Bookmark'}));
+      // Convert bookmarks from the requested replay window, not from job execution time.
+      const clipStart=requestedAt-seconds*1000,now=Date.now();
+      const markers=bookmarks.filter(t=>t>=clipStart&&t<=requestedAt+2000).map(t=>({seconds:+Math.max(0,Math.min(seconds,(t-clipStart)/1000)).toFixed(1),label:'Bookmark'}));
       bookmarks=bookmarks.filter(t=>now-t<6*60000);
-      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:now,duration:seconds,kind:'original',markers});
+      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:requestedAt,duration:seconds,kind:'original',markers});
       notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);
       if(settings.soundAlerts)captureCommand({action:'chime'});return item;
     }catch(e){try{fs.unlinkSync(out)}catch{};notice('Replay save failed',error(e).slice(0,180));throw e}
@@ -585,16 +622,19 @@ function captureRequest(action,payload={},options={}){
   if(!captureWin||captureWin.isDestroyed())return Promise.reject(Error('Capture worker is not available.'));
   return new Promise((resolve,reject)=>{
     const id=String(++captureSequence);
-    const timer=setTimeout(()=>{captureRequests.delete(id);reject(Error(options.timeoutMessage||'Capture update timed out. Check the recorder state.'))},options.timeout||30000);
+    // Keep one stable object identity: if captureReady is late, dispatchCapture
+    // queues this exact object, so a timeout can remove it from that queue.
+    const command={action,id,...payload};
+    const timer=setTimeout(()=>{
+      captureRequests.delete(id);
+      const at=pendingCaptureCommands.indexOf(command);if(at>=0)pendingCaptureCommands.splice(at,1);
+      reject(Error(options.timeoutMessage||'Capture update timed out. Check the recorder state.'));
+    },options.timeout||30000);
     captureRequests.set(id,{resolve,reject,timer,returnValue:!!options.returnValue});
-    try{dispatchCapture({action,id,...payload})}
+    try{dispatchCapture(command)}
     catch(e){clearTimeout(timer);captureRequests.delete(id);reject(e)}
   });
 }
-const reconfigureCapture=patch=>captureRequest('reconfigure',{patch});
-// The settings dropdown is a playback/output device list; Windows input IDs are a
-// different namespace. The mic test always checks the default input that capture uses.
-const micTest=()=>captureRequest('mic-test',{},{returnValue:true,timeout:15000,timeoutMessage:'Microphone test timed out.'});
 ipcMain.on('capture-reconfigure-done',(event,response)=>{
   if(!captureWin||event.sender!==captureWin.webContents)return;
   const req=captureRequests.get(String(response?.id));if(!req)return;
@@ -680,7 +720,7 @@ ipcMain.handle('audio-devices',()=>outputDevices());
 ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mode))return 'browser';if(id!=='default'&&!nativeAudioAvailable())throw Error('Selected audio output requires the bundled Windows WickedAudio helper.');return nativeAudioAvailable()?'native':'browser'});
 ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Wicked Clips capture',String(details).slice(0,280))});
 
-ipcMain.handle('capture-reconfigure',(_ev,patch)=>reconfigureCapture(patch||{}));
+ipcMain.handle('capture-reconfigure',(_ev,patch)=>captureRequest('reconfigure',{patch:patch||{}}));
 ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
 ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
 ipcMain.handle('clips',()=>listClips());
@@ -717,9 +757,24 @@ ipcMain.handle('trash-empty',()=>{loadTrash();for(const t of trash.slice())purge
 ipcMain.handle('storage-stats',()=>storageStats());
 ipcMain.handle('copy-clip-path',(_e,id)=>{clipboard.writeText(safeClip(id).path);return true});
 ipcMain.handle('copy-clip-image',(_e,id)=>copyClipImage(id));
-ipcMain.handle('mic-test',()=>micTest());
+// The settings dropdown lists playback devices; the mic test always uses the
+// default input that capture uses, because Windows input IDs are a different namespace.
+ipcMain.handle('mic-test',()=>captureRequest('mic-test',{},{returnValue:true,timeout:15000,timeoutMessage:'Microphone test timed out.'}));
 ipcMain.handle('choose-folder',async()=>{const p=await dialog.showOpenDialog(side?.isVisible()?side:win,{properties:['openDirectory','createDirectory']});return p.canceled?null:p.filePaths[0]});ipcMain.handle('open-folder',()=>shell.openPath(outputDir()));
-ipcMain.handle('side',()=>toggleSide());ipcMain.handle('side-hide',()=>slide(false));ipcMain.handle('toggle-capture',()=>{requestCaptureToggle();return true});ipcMain.handle('window',(_e,action)=>{if(action==='minimize')win.minimize();else if(action==='hide'){const target=win;win=null;target.destroy()}else if(action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();else if(action==='show')openWindow();else if(action==='library')openWindow('library');else if(action==='settings')openWindow('settings')});
+ipcMain.handle('side',()=>toggleSide());ipcMain.handle('side-hide',()=>slide(false));ipcMain.handle('toggle-capture',()=>{requestCaptureToggle();return true});
+ipcMain.handle('window',(_e,action)=>{
+  // State probes let the smoke test prove this is a real minimize, not hide/no-op.
+  if(action==='isMinimized')return !!(win&&!win.isDestroyed()&&win.isMinimized());
+  if(action==='isVisible')return !!(win&&!win.isDestroyed()&&win.isVisible());
+  if(!win||win.isDestroyed())return true;
+  if(action==='minimize')win.minimize();
+  else if(action==='hide'){const target=win;win=null;target.destroy()}
+  else if(action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();
+  else if(action==='show')openWindow();
+  else if(action==='library')openWindow('library');
+  else if(action==='settings')openWindow('settings');
+  return true;
+});
 // Screenshot surface: every message is bound to the one live selector window.
 ipcMain.handle('screenshot',()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)));return true});
 ipcMain.handle('screenshot-frame',ev=>{
@@ -730,10 +785,12 @@ ipcMain.on('screenshot-ready',ev=>{
   if(!screenshotSource(ev)||!screenshotWin)return;
   screenshotWin.show();screenshotWin.focus();screenshotWin.setAlwaysOnTop(true,'screen-saver');
 });
-ipcMain.on('screenshot-cancel',ev=>{if(screenshotSource(ev))closeScreenshot()});
+ipcMain.on('screenshot-cancel',ev=>{if(screenshotSource(ev)){screenshotCommitting=false;closeScreenshot()}});
 ipcMain.handle('screenshot-commit',async(ev,rect)=>{
   if(!screenshotSource(ev))throw Error('Screenshot selector is no longer active.');
-  return commitScreenshot(rect);
+  // A focus loss during the await must not destroy the selector before the reply.
+  screenshotCommitting=true;
+  try{return await commitScreenshot(rect)}finally{screenshotCommitting=false}
 });
 ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev'});
 ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev'});

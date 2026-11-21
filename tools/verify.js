@@ -2,13 +2,12 @@
 // Sanity-check the recovered source tree against the pristine shipped ASAR.
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const asar = require('@electron/asar');
+const sha = require('./sha256');
 
 const root = path.resolve(__dirname, '..');
 const pristine = path.join(root, '_original', 'app.asar');
 const working = path.join(root, 'app');
-const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 
 const originalHash = sha(pristine);
 const listed = asar.listPackage(pristine).map(p => p.replace(/^[/\\]+/, '').replace(/\\/g, '/')).filter(Boolean);
@@ -40,11 +39,12 @@ const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(e => {
   else if (/\.(js|html|css|json|yml|ps1|md)$/i.test(e.name)) scanFiles.push(p);
 });
 scanDirs.forEach(walk);
+// Read each candidate once; both the branding and stale-version scanners use the same lines.
+const scanText = new Map(scanFiles.map(file => [file, fs.readFileSync(file, 'utf8').split(/\r?\n/)]));
 const leftovers = [];
 const oldName = new RegExp('a' + 'ero', 'i'); // built at runtime so this file passes its own scan
 for (const file of scanFiles) {
-  const text = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-  text.forEach((line, i) => { if (oldName.test(line)) leftovers.push(`${path.relative(root, file)}:${i + 1}`); });
+  scanText.get(file).forEach((line, i) => { if (oldName.test(line)) leftovers.push(`${path.relative(root, file)}:${i + 1}`); });
 }
 console.log('Branding          :', leftovers.length ? `FAIL — ${leftovers.length} old-name reference(s)` : 'OK (no old-name references)');
 if (leftovers.length) { console.log('  ' + leftovers.slice(0, 10).join('\n  ')); process.exitCode = 1; }
@@ -53,8 +53,7 @@ if (leftovers.length) { console.log('  ' + leftovers.slice(0, 10).join('\n  '));
 const staleVersion = [];
 const oldVersion = new RegExp('v0' + '\\.8', 'i'); // built at runtime so this file passes its own scan
 for (const file of scanFiles) {
-  const text = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-  text.forEach((line, i) => { if (oldVersion.test(line)) staleVersion.push(`${path.relative(root, file)}:${i + 1}`); });
+  scanText.get(file).forEach((line, i) => { if (oldVersion.test(line)) staleVersion.push(`${path.relative(root, file)}:${i + 1}`); });
 }
 console.log('Version string      :', staleVersion.length ? `FAIL — ${staleVersion.length} stale version reference(s)` : 'OK (v1.0)');
 if (staleVersion.length) { console.log('  ' + staleVersion.slice(0, 10).join('\n  ')); process.exitCode = 1; }
@@ -146,7 +145,7 @@ for (const [label, ok] of [['Recently Deleted', trash], ['Storage breakdown', st
 // (but only once in-flight saves release them), trash/restore must keep clip metadata,
 // the worker must announce readiness and be destroyed on crash, a failed start must
 // clear its health interval, and the mic test must not treat an output ID as an input.
-const bufferCleanup = /function cleanupSessionDir/.test(mainSrc) && /fs\.promises\.rm\(dir,\{recursive:true,force:true\}\)/.test(mainSrc) && /cleanupSessionDir\(ctx\.dir\)/.test(mainSrc) && /holdSaveDir\(ctx\.dir\)/.test(mainSrc) && /releaseSaveDir\(ctx\.dir\)/.test(mainSrc);
+const bufferCleanup = /function cleanupSessionDir/.test(mainSrc) && /fs\.promises\.rm\(dir,\{recursive:true,force:true,signal:controller\.signal\}\)/.test(mainSrc) && /const removing=removingDirs\.get\(dir\);\s*if\(removing\)removing\.abort\(\);/.test(mainSrc) && /if\(controller\.signal\.aborted\)\{[\s\S]{0,220}pendingDirCleanup\.add\(dir\);\s*else cleanupSessionDir\(dir\);/.test(mainSrc) && /cleanupSessionDir\(ctx\.dir\)/.test(mainSrc) && /holdSaveDir\(ctx\.dir\)/.test(mainSrc) && /releaseSaveDir\(ctx\.dir\)/.test(mainSrc);
 const trashMetadata = /duration:\+c\.duration\|\|0,kind:c\.kind/.test(mainSrc) && /markers:Array\.isArray\(c\.markers\)/.test(mainSrc) && /id:String\(entry\.id\|\|Date\.now\(\)\)/.test(mainSrc) && /markers:Array\.isArray\(entry\.markers\)/.test(mainSrc) && !/favorites\.json/.test(mainSrc);
 const workerReady = /ipcMain\.on\('capture-ready'/.test(mainSrc) && /captureReady:.*ipcRenderer\.send\('capture-ready'\)/.test(preloadSrc) && /window\.wicked\.captureReady\(\)/.test(captureSrc) && /if\(!captureReady\)\{pendingCaptureCommands\.push\(data\);return\}/.test(mainSrc);
 const workerTeardown = /const old=captureWin;captureWin=null;captureReady=false/.test(mainSrc) && /old\.destroy\(\)/.test(mainSrc) && /clearInterval\(healthTimer\);healthTimer=null;try\{collectHealth\(\)\}/.test(captureSrc);
@@ -177,12 +176,53 @@ for (const [label, ok] of [['Screenshot frozen frame', frozenFrame], ['Screensho
 // Minimize must stay a real window minimize. The old handler destroyed the
 // dashboard on minimize and window-all-closed lacked preventDefault, so the
 // tray-hosted app quit with it. Hide-to-tray still destroys intentionally.
-const minimizeBehavior = !/win\.on\('minimize'/.test(mainSrc) && /app\.on\('window-all-closed',e=>\{if\(!shouldQuit\)e\.preventDefault\(\)\}\)/.test(mainSrc) && /id="minimize"[^>]*title="Minimize"/.test(indexSrc);
+const minimizeBehavior = !/win\.(on|once)\(\s*['"]minimize['"]/.test(mainSrc)
+  && /app\.on\('window-all-closed',e=>\{if\(!shouldQuit\)e\.preventDefault\(\)\}\)/.test(mainSrc)
+  && /id="minimize"[^>]*title="Minimize"/.test(indexSrc)
+  && /action==='minimize'\)win\.minimize\(\)/.test(mainSrc)
+  && /if\(!win\|\|win\.isDestroyed\(\)\)return true;/.test(mainSrc);
 console.log('Minimize keeps app    :', minimizeBehavior ? 'OK' : 'FAIL');
 if (!minimizeBehavior) process.exitCode = 1;
 
-const indexHtml = indexSrc;
-const hasWLogo = /logo-emblem">W</.test(indexHtml) && /rail-crown">WC</.test(indexHtml);
+// Full bug/redundancy audit: state must converge after old encoders close, queued saves
+// must hold their segment directory, worker commands must never interleave, and UI
+// controls must not keep stale/dead aliases. These guards fail the build if regressed.
+const currentEngineOnly = (mainSrc.match(/if\(engine===ctx\)\{recording=false;audioActive=false;engine=null\}/g) || []).length >= 2;
+const queuedSaveHeld = /holdSaveDir\(ctx\.dir\);\s*const job=async/.test(mainSrc) && /releaseSaveDir\(ctx\.dir\)/.test(mainSrc);
+const serializedCommands = /let commandQueue=Promise\.resolve\(\)/.test(captureSrc) && /commandQueue=commandQueue\.then\(\(\)=>runCommand\(msg\)\)/.test(captureSrc);
+const timeoutRemovesQueued = /pendingCaptureCommands\.indexOf\(command\)/.test(mainSrc) && /dispatchCapture\(command\)/.test(mainSrc);
+const restartBudgetFailsFast = /if\(!allowRestart\(\)\)\{[\s\S]{0,500}rejectPendingCaptures/.test(mainSrc);
+const windowStateProbe = /action==='isMinimized'/.test(mainSrc) && /action==='isVisible'/.test(mainSrc);
+const overloadConverges = /ctx\.stopping=true;[\s\S]{0,240}dispatchCapture\(\{action:'restart'\}/.test(mainSrc);
+const noSessionOnBadAudio = /const useNative=[\s\S]{0,400}Selected output needs WickedAudio[\s\S]{0,180}const dir=path\.join\(recordDir\(\)/.test(mainSrc);
+const sideFpsFixed = /for="sideFpsSelect"/.test(overlayHtml) && /id="sideFpsSelect"/.test(overlayHtml) && /sideFpsSelect/.test(overlaySrc) && !/\['sideFps',/.test(overlaySrc);
+const exportRecentFixed = /latestExportClip=latest\|\|null/.test(overlaySrc) && /\$\('exportRecent'\)\.onclick=\(\)=>\{const c=latestExportClip/.test(overlaySrc) && /if\(id===clipId\)\{try\{trim=readTrim\(\)\}/.test(overlaySrc);
+const shotCancelFixed = /if\(committing\)return;\s*window\.wicked\.cancelScreenshot\(\)/.test(shotJs) && /pointercancel/.test(shotJs);
+const shotDragCleanup = /async function finishDrag/.test(shotJs) && /document\.removeEventListener\('pointerup',finishDrag\)/.test(shotJs) && /if\(!drag\)return;/.test(shotJs);
+const saveWindowFrozen = /const requestedAt=Date\.now\(\);\s*const segments=selectSegments\(listSegments\(ctx\.dir\),settings\.duration,requestedAt,true\)/.test(mainSrc) && /clipStart=requestedAt-seconds\*1000/.test(mainSrc) && /created:requestedAt/.test(mainSrc);
+const screenshotBlurGuard = /current\.on\('blur',\(\)=>\{if\(screenshotWin===current&&!screenshotCommitting\)closeScreenshot\(\)\}\)/.test(mainSrc) && /screenshotCommitting=true;\s*try\{return await commitScreenshot\(rect\)\}finally\{screenshotCommitting=false\}/.test(mainSrc);
+const rendererIpcCatch = /window\.wicked\.side\(\)\.catch/.test(rendererSrc) && /window\.wicked\.openFolder\(\)\.catch/.test(rendererSrc);
+const smokeSrc = fs.readFileSync(path.join(root, 'tools', 'smoke.js'), 'utf8');
+const smokeRuntimeGuards = /async function waitForNoChildren/.test(smokeSrc) && /const liveChildren = await waitForNoChildren\(app\.pid\)/.test(smokeSrc) && /1920 \/ sourceW, 1080 \/ sourceH/.test(smokeSrc) && /const call = \(method, params = \{\}, timeoutMs = 60000\)/.test(smokeSrc);
+const deadCodeGone = !/\bqualityBitrate\b/.test(rendererSrc) && !/\bcaptureConstraints\b/.test(rendererSrc) && !/ui-suspended/.test(preloadSrc + rendererSrc) && !/mediaBitrate/.test(utilsSrc) && !/\.clip-glyph\.still\.off/.test(fs.readFileSync(path.join(working, 'styles.css'), 'utf8'));
+const ffmpegStaticExcluded = (() => { const yml = fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8'); return !/asarUnpack:/.test(yml) && /!\*\*\/node_modules\/ffmpeg-static\/\*\*\/\*/.test(yml); })();
+for (const [label, ok] of [
+  ['Old engine isolation', currentEngineOnly], ['Queued save hold', queuedSaveHeld],
+  ['Serialized capture commands', serializedCommands], ['Timeout queue cleanup', timeoutRemovesQueued],
+  ['Restart budget fail-fast', restartBudgetFailsFast], ['Window state probes', windowStateProbe],
+  ['Overload convergence', overloadConverges], ['No orphan session dir', noSessionOnBadAudio],
+  ['Side FPS selector', sideFpsFixed], ['Side export target', exportRecentFixed],
+  ['Screenshot cancel safety', shotCancelFixed], ['Selector drag cleanup', shotDragCleanup],
+  ['Queued save time frozen', saveWindowFrozen], ['Screenshot blur guard', screenshotBlurGuard],
+  ['Renderer IPC catches', rendererIpcCatch], ['Smoke runtime guards', smokeRuntimeGuards],
+  ['Dead code removed', deadCodeGone],
+  ['Dev FFmpeg excluded', ffmpegStaticExcluded]
+]) {
+  console.log(label.padEnd(26) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
+const hasWLogo = /logo-emblem">W</.test(indexSrc) && /rail-crown">WC</.test(indexSrc);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');
 if (!hasWLogo) process.exitCode = 1;
 console.log('Native helper     :', fs.existsSync(path.join(root, 'bin', 'WickedAudio.exe')) ? 'OK WickedAudio.exe' : 'FAIL');

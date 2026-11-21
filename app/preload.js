@@ -6,5 +6,5 @@ contextBridge.exposeInMainWorld('wicked',{
   chooseFolder:()=>call('choose-folder'),openFolder:()=>call('open-folder'),side:()=>call('side'),hideSide:()=>call('side-hide'),window:action=>call('window',action),
   screenshot:()=>call('screenshot'),screenshotFrame:()=>call('screenshot-frame'),screenshotReady:()=>ipcRenderer.send('screenshot-ready'),cancelScreenshot:()=>ipcRenderer.send('screenshot-cancel'),commitScreenshot:rect=>call('screenshot-commit',rect),
   bookmark:()=>call('bookmark'),bookmarkClip:(id,seconds)=>call('bookmark-clip',id,seconds),diagnostics:()=>call('diagnostics'),testExport:()=>call('test-export'),copyText:text=>call('copy-text',text),
-  on:(name,fn)=>{if(!['state','notice','library','trash','clip-saved','progress','capture-toggle','capture-reconfigure','capture-command','ui-suspended','show-tab','update','health'].includes(name))throw Error('Unsupported event');const listener=(_event,payload)=>fn(payload);ipcRenderer.on(name,listener);return()=>ipcRenderer.removeListener(name,listener)}
+  on:(name,fn)=>{if(!['state','notice','library','trash','progress','capture-command','show-tab','update','health'].includes(name))throw Error('Unsupported event');const listener=(_event,payload)=>fn(payload);ipcRenderer.on(name,listener);return()=>ipcRenderer.removeListener(name,listener)}
 });

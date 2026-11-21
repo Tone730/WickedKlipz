@@ -4,16 +4,12 @@
 const asar = require('@electron/asar');
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
+const sha256 = require('./sha256');
 
 const root = path.resolve(__dirname, '..');
 const src = path.join(root, 'app');
 const outDir = path.join(root, 'dist-packed');
 const out = path.join(outDir, 'app.asar');
-
-function sha256(file) {
-  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-}
 
 (async () => {
   if (!fs.existsSync(path.join(src, 'main.js'))) {

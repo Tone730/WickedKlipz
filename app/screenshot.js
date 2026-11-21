@@ -29,6 +29,7 @@ async function commit(rect){
   if(committing||!frame)return;
   committing=true;
   $('busy').classList.remove('hidden');
+  $('cancelBtn').disabled=true;
   try{
     const result=await window.wicked.commitScreenshot(rect);
     // Close only after the invoke reply has been delivered, so a destroyed sender can
@@ -38,9 +39,16 @@ async function commit(rect){
   }catch(e){
     committing=false;
     $('busy').classList.add('hidden');
+    $('cancelBtn').disabled=false;
     $('guide').textContent='Screenshot failed: '+msg(e)+' — try again or press Esc.';
     return null;
   }
+}
+function cancel(){
+  // Once the main process has started writing the PNG, Esc/Cancel must not destroy
+  // the selector underneath an in-flight commit and hide a successful save.
+  if(committing)return;
+  window.wicked.cancelScreenshot();
 }
 async function init(){
   try{
@@ -59,24 +67,36 @@ async function init(){
     setTimeout(()=>window.wicked.cancelScreenshot(),1200);
   }
 }
+async function finishDrag(event){
+  document.removeEventListener('pointermove',paintSelection);
+  document.removeEventListener('pointercancel',cancelDrag);
+  if(!drag)return;
+  const box=paintSelection(event)||{left:drag.x,top:drag.y,width:0,height:0};
+  drag=null;
+  if(box.width<8||box.height<8){$('selection').classList.add('hidden');return}
+  await commit(toSourceRect(box));
+}
+function cancelDrag(){
+  // A cancelled pointer must also drop the pending one-shot pointerup listener;
+  // otherwise the next unrelated release dereferences the null drag state.
+  document.removeEventListener('pointermove',paintSelection);
+  document.removeEventListener('pointerup',finishDrag);
+  drag=null;
+  $('selection').classList.add('hidden');
+}
 document.addEventListener('pointerdown',e=>{
   if(committing||e.button!==0||e.target.closest('button'))return;
   drag={x:e.clientX,y:e.clientY};
   $('selection').classList.remove('hidden');
   paintSelection(e);
   document.addEventListener('pointermove',paintSelection);
-  document.addEventListener('pointerup',async event=>{
-    document.removeEventListener('pointermove',paintSelection);
-    const box=paintSelection(event)||{left:drag.x,top:drag.y,width:0,height:0};
-    drag=null;
-    if(box.width<8||box.height<8){$('selection').classList.add('hidden');return}
-    await commit(toSourceRect(box));
-  },{once:true});
+  document.addEventListener('pointerup',finishDrag,{once:true});
+  document.addEventListener('pointercancel',cancelDrag,{once:true});
 });
 $('fullBtn').onclick=()=>frame&&commit({x:0,y:0,width:frame.width,height:frame.height});
-$('cancelBtn').onclick=()=>window.wicked.cancelScreenshot();
+$('cancelBtn').onclick=cancel;
 document.addEventListener('keydown',e=>{
-  if(e.key==='Escape'){e.preventDefault();window.wicked.cancelScreenshot()}
+  if(e.key==='Escape'){e.preventDefault();cancel()}
   else if(e.key==='Enter'&&frame){e.preventDefault();$('fullBtn').click()}
 });
 init();

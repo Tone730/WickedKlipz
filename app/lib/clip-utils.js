@@ -36,7 +36,6 @@ function normalizeSettings(current,patch={}){
 function fmt(s){s=Math.max(0,Math.round(+s||0));return s>=60?`${Math.floor(s/60)}m${s%60?' '+s%60+'s':''}`:`${s}s`}
 function human(bytes){return (bytes/1048576).toFixed(1)+' MB'}
 function estimateOutput(sec,targetMB){const duration=Math.max(1,+sec||1),bytes=Math.max(8,Math.min(500,+targetMB||24))*1048576;const totalKbps=Math.floor(bytes*8*0.84/duration/1000);const audioKbps=totalKbps<400?48:totalKbps<750?64:96;const videoKbps=Math.max(90,totalKbps-audioKbps);const width=videoKbps<380?640:videoKbps<800?854:videoKbps<1500?960:videoKbps<3400?1280:1920;return {targetBytes:bytes,videoKbps,audioKbps,width,fps:videoKbps<1250?30:60}}
-function mediaBitrate(settings){const base={efficient:8000000,balanced:14000000,high:22000000}[settings.quality]||14000000;const factor={'720p':0.65,'1080p':1,'1440p':1.55,native:1}[settings.resolution]||1;return Math.round(base*factor*(settings.fps===30?0.7:1));}
 function normalizeTrim(duration,start,end){const total=Number(duration);if(!Number.isFinite(total)||total<=0)return null;let a=Number(start),b=Number(end);if(!Number.isFinite(a))a=0;if(!Number.isFinite(b))b=total;a=Math.max(0,Math.min(a,total));b=Math.max(0,Math.min(b,total));if(b-a<0.5)return null;return {start:+a.toFixed(2),end:+b.toFixed(2),duration:+(b-a).toFixed(2)}}
 // Newest-first by creation time; a limit of 0 means keep everything. Pure so it can
 // be unit-tested without touching the filesystem.
@@ -45,4 +44,4 @@ function clipsToPrune(clips,maxClips){
   if(!limit||!Array.isArray(clips)||clips.length<=limit)return [];
   return [...clips].sort((a,b)=>(+b.created||0)-(+a.created||0)).slice(limit);
 }
-module.exports={DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,mediaBitrate,normalizeTrim,clipsToPrune};
+module.exports={DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,normalizeTrim,clipsToPrune};

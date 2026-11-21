@@ -5,13 +5,15 @@
 // which only checks static strings. Run with: npm run smoke
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
 const exe = process.env.WC_SMOKE_EXE || path.join(root, 'dist', 'win-unpacked', 'Wicked Clips.exe');
 const ffmpeg = process.env.WC_SMOKE_FFMPEG || path.join(root, 'dist', 'win-unpacked', 'resources', 'bin', 'ffmpeg.exe');
-const base = path.join(os.tmpdir(), 'opencode', 'wc-smoke');
+// A per-process profile prevents parallel smoke runs from sharing state or fighting over cleanup.
+const base = path.join(os.tmpdir(), 'opencode', `wc-smoke-${process.pid}`);
 const userData = path.join(base, 'userdata');
 const clipsDir = path.join(base, 'clips');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -34,16 +36,16 @@ function runFfmpeg(args) {
     return { code: e.status, out: Buffer.concat([e.stdout || Buffer.alloc(0), e.stderr || Buffer.alloc(0)]).toString() };
   }
 }
-async function waitForFile(before, timeoutMs = 30000) {
+async function waitForNewFile(before, pattern, { timeoutMs = 30000, minBytes = 1500, settleMs = 500, pollMs = 500 } = {}) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
-    await sleep(500);
-    const found = fs.readdirSync(clipsDir).filter(f => /^Wicked_.*\.mkv$/.test(f) && !before.has(f));
+    await sleep(pollMs);
+    const found = fs.readdirSync(clipsDir).filter(f => pattern.test(f) && !before.has(f));
     if (found.length) {
       const file = path.join(clipsDir, found[0]);
       const size = fs.statSync(file).size;
-      await sleep(1000);
-      if (fs.statSync(file).size === size && size > 1500) return file;
+      await sleep(settleMs);
+      if (fs.statSync(file).size === size && size >= minBytes) return file;
     }
   }
   return null;
@@ -53,23 +55,80 @@ function pngSize(file) {
   if (b.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') fail(`Not a PNG: ${file}`);
   return { width: b.readUInt32BE(16), height: b.readUInt32BE(20), bytes: b.length };
 }
-async function waitForPng(before, timeoutMs = 15000) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < timeoutMs) {
-    await sleep(400);
-    const found = fs.readdirSync(clipsDir).filter(f => /^Wicked_Shot_.*\.png$/.test(f) && !before.has(f));
-    if (found.length) {
-      const file = path.join(clipsDir, found[0]);
-      const size = fs.statSync(file).size;
-      await sleep(400);
-      if (fs.statSync(file).size === size && size > 1000) return file;
-    }
-  }
-  return null;
+const portAvailable = port => new Promise(resolve => {
+  const server = net.createServer();
+  server.once('error', () => resolve(false));
+  server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)));
+});
+async function chooseDebugPort() {
+  const start = 9400 + (process.pid % 500);
+  for (let port = start; port < start + 100; port++) if (await portAvailable(port)) return port;
+  fail('No free remote-debugging port found');
 }
+function childProcesses(parentPid) {
+  const ps = `Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq ${parentPid} -and @('ffmpeg.exe','WickedAudio.exe') -contains $_.Name } | ForEach-Object { "$($_.ProcessId):$($_.Name)" }`;
+  try {
+    const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', windowsHide: true }).trim();
+    return out ? out.split(/\r?\n/).filter(Boolean) : [];
+  } catch { return []; }
+}
+function processAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+async function waitForNoChildren(parentPid, timeoutMs = 12000) {
+  const t0 = Date.now();
+  let children = childProcesses(parentPid);
+  while (children.length && Date.now() - t0 < timeoutMs) {
+    await sleep(250);
+    children = childProcesses(parentPid);
+  }
+  return children;
+}
+
 
 (async () => {
   let app = null, cdp = null;
+  const exceptions = [], consoleErrors = [];
+  // One CDP client implementation serves the dashboard and the screenshot selector.
+  // Both targets feed the same exception/console collectors so neither can hide errors.
+  const createCdp = async target => {
+    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((res, rej) => { socket.onopen = res; socket.onerror = rej; });
+    let seq = 0; const pending = new Map();
+    socket.onmessage = event => {
+      const m = JSON.parse(event.data);
+      if (m.id && pending.has(m.id)) {
+        const q = pending.get(m.id); pending.delete(m.id);
+        m.error ? q.rej(new Error(JSON.stringify(m.error))) : q.res(m.result);
+      } else if (m.method === 'Runtime.exceptionThrown') {
+        exceptions.push((m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || 'unknown').slice(0, 400));
+      } else if (m.method === 'Runtime.consoleAPICalled' && m.params?.type === 'error') {
+        consoleErrors.push((m.params.args || []).map(a => a.value || a.description || '').join(' ').slice(0, 300));
+      }
+    };
+    // Every CDP request gets a deadline. A stalled renderer used to hang the whole
+    // smoke run instead of reporting which step stopped responding.
+    // Desktop capture startup can briefly block a renderer main thread on RDP sessions;
+    // 60s leaves room without letting a genuinely stuck target hang the whole run.
+    const call = (method, params = {}, timeoutMs = 60000) => new Promise((res, rej) => {
+      const id = ++seq;
+      const timer = setTimeout(() => {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        rej(new Error(`CDP ${method} timed out after ${timeoutMs}ms: ${JSON.stringify(params).slice(0, 180)}`));
+      }, timeoutMs);
+      pending.set(id, { res: v => { clearTimeout(timer); res(v); }, rej: e => { clearTimeout(timer); rej(e); } });
+      try { socket.send(JSON.stringify({ id, method, params })); }
+      catch (e) { clearTimeout(timer); pending.delete(id); rej(e); }
+    });
+    const ev = async expr => {
+      const o = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+      if (o.exceptionDetails) throw new Error(JSON.stringify(o.exceptionDetails.exception));
+      return o.result.value;
+    };
+    await call('Runtime.enable');
+    return { socket, call, ev, close: () => { try { socket.close(); } catch {} } };
+  };
   removeBase();
   fs.mkdirSync(userData, { recursive: true });
   fs.mkdirSync(clipsDir, { recursive: true });
@@ -93,7 +152,8 @@ async function waitForPng(before, timeoutMs = 15000) {
   try {
     if (!fs.existsSync(exe)) fail(`Missing app: ${exe} (run npm run dist first)`);
     if (!fs.existsSync(ffmpeg)) fail(`Missing FFmpeg: ${ffmpeg}`);
-    const port = 9400 + (process.pid % 500);
+    const port = await chooseDebugPort();
+    log(`debug port: ${port}`);
     app = spawn(exe, [`--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], { cwd: base, windowsHide: false });
     let logs = '';
     app.stdout.on('data', d => { logs = (logs + d.toString()).slice(-20000); });
@@ -107,55 +167,8 @@ async function waitForPng(before, timeoutMs = 15000) {
     }
     const page = targets && targets.find(t => /index\.html/.test(t.url));
     if (!page) fail('Dashboard did not open');
-    cdp = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((res, rej) => { cdp.onopen = res; cdp.onerror = rej; });
-
-    let seq = 0;
-    const pending = new Map();
-    const exceptions = [], consoleErrors = [];
-    cdp.onmessage = e => {
-      const m = JSON.parse(e.data);
-      if (m.id && pending.has(m.id)) {
-        const q = pending.get(m.id); pending.delete(m.id);
-        m.error ? q.rej(new Error(JSON.stringify(m.error))) : q.res(m.result);
-      } else if (m.method === 'Runtime.exceptionThrown') {
-        exceptions.push((m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || 'unknown').slice(0, 400));
-      } else if (m.method === 'Runtime.consoleAPICalled' && m.params?.type === 'error') {
-        consoleErrors.push((m.params.args || []).map(a => a.value || a.description || '').join(' ').slice(0, 300));
-      }
-    };
-    const call = (method, params = {}) => new Promise((res, rej) => { const id = ++seq; pending.set(id, { res, rej }); cdp.send(JSON.stringify({ id, method, params })); });
-    const ev = async expr => {
-      const o = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
-      if (o.exceptionDetails) throw new Error(JSON.stringify(o.exceptionDetails.exception));
-      return o.result.value;
-    };
-    // The screenshot selector is a second renderer. Attach to it with the same CDP
-    // helpers so its exceptions count toward the smoke result, then detach on close.
-    const attach = async page => {
-      const socket = new WebSocket(page.webSocketDebuggerUrl);
-      await new Promise((res, rej) => { socket.onopen = res; socket.onerror = rej; });
-      let n = 0; const waiting = new Map();
-      socket.onmessage = event => {
-        const m = JSON.parse(event.data);
-        if (m.id && waiting.has(m.id)) {
-          const q = waiting.get(m.id); waiting.delete(m.id);
-          m.error ? q.rej(new Error(JSON.stringify(m.error))) : q.res(m.result);
-        } else if (m.method === 'Runtime.exceptionThrown') {
-          exceptions.push((m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || 'unknown').slice(0, 400));
-        } else if (m.method === 'Runtime.consoleAPICalled' && m.params?.type === 'error') {
-          consoleErrors.push((m.params.args || []).map(a => a.value || a.description || '').join(' ').slice(0, 300));
-        }
-      };
-      const sc = (method, params = {}) => new Promise((res, rej) => { const id = ++n; waiting.set(id, { res, rej }); socket.send(JSON.stringify({ id, method, params })); });
-      const sev = async expr => {
-        const o = await sc('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
-        if (o.exceptionDetails) throw new Error(JSON.stringify(o.exceptionDetails.exception));
-        return o.result.value;
-      };
-      await sc('Runtime.enable');
-      return { ev: sev, close: () => { try { socket.close(); } catch {} } };
-    };
+    cdp = await createCdp(page);
+    const { call, ev } = cdp;
     const screenshotTarget = async (timeoutMs = 10000) => {
       const t0 = Date.now();
       while (Date.now() - t0 < timeoutMs) {
@@ -195,7 +208,6 @@ async function waitForPng(before, timeoutMs = 15000) {
       if (last) log(`dashboard wait: ${last} exceptions=${exceptions.length} console=${consoleErrors.length}`);
       return false;
     };
-    await call('Runtime.enable');
 
     const diag = JSON.parse(await ev('window.wicked.diagnostics().then(d=>JSON.stringify(d))'));
     log(`startup: packaged=${diag.packaged} ffmpeg=${String(diag.ffmpeg || '').slice(0, 24)} library=${diag.clips}`);
@@ -208,19 +220,32 @@ async function waitForPng(before, timeoutMs = 15000) {
     // The old handler destroyed the window on every minimize event and, because
     // window-all-closed did not prevent Electron's default quit, exited the app.
     const minimizeCheck = (async () => {
-      const minimized = await ev(`window.wicked.window('minimize').then(()=>'ok').catch(e=>'ERR:'+e.message)`);
-      if (minimized !== 'ok') return `minimize request failed: ${minimized}`;
-      await sleep(800);
+      // Click the real titlebar control and assert observable window state. Calling the
+      // IPC directly used to pass even when the button was unwired or merely hid the app.
+      const clicked = await ev(`(()=>{const b=document.getElementById('minimize');if(!b)return 'ERR:button missing';b.click();return 'ok'})()`);
+      if (clicked !== 'ok') return `minimize button missing: ${clicked}`;
+      let isMinimized = false;
+      for (let i = 0; i < 40; i++) {
+        await sleep(150);
+        isMinimized = await ev(`window.wicked.window('isMinimized').then(v=>v===true).catch(()=>false)`);
+        if (isMinimized) break;
+      }
+      if (!isMinimized) return 'minimize button did not actually minimize the window';
+      const visible = await ev(`window.wicked.window('isVisible')`);
+      if (visible !== false) return `minimized window is still visible (${visible})`;
+      await sleep(400);
       const afterMinimize = await debugTargets(port);
       if (!afterMinimize.some(t => /index\.html/.test(t.url))) return 'minimize destroyed the dashboard window';
       if (app.exitCode !== null) return 'minimize quit the app';
       const restoreResult = await ev(`window.wicked.window('show').then(()=>'ok').catch(e=>'ERR:'+e.message)`);
       if (restoreResult !== 'ok') return `restore after minimize failed: ${restoreResult}`;
+      const restoredVisible = await ev(`window.wicked.window('isVisible')`);
+      if (restoredVisible !== true) return `window did not become visible after restore (${restoredVisible})`;
       return 'ok';
     })();
     const minResult = await Promise.race([minimizeCheck, sleep(12000).then(() => 'ERR:minimize check timed out')]);
     if (minResult !== 'ok') fail(minResult);
-    log('minimize: dashboard and app stayed alive');
+    log('minimize: real minimize + restore verified');
 
     const seedNames = settled.map(c => c.name);
     log(`retention startup: kept ${seedNames.join(', ')}`);
@@ -269,7 +294,14 @@ async function waitForPng(before, timeoutMs = 15000) {
     for (let i = 0; i < 20; i++) { await sleep(1000); h = await health(); if (h && h.uptime >= 8) break; }
     log(`capture: active=${h.active} ${h.width}x${h.height}@${h.fps} kbps=${h.kbps} dropped=${h.dropped}`);
     if (!h.active) fail('Capture telemetry says inactive');
-    if (h.width !== 1920 || h.height !== 1080) fail(`Unexpected capture size ${h.width}x${h.height}`);
+    const display = JSON.parse(await ev(`JSON.stringify({w:screen.width,h:screen.height,dpr:window.devicePixelRatio||1})`));
+    // The seeded profile requests 1080p, which capture.js applies as maxWidth/maxHeight.
+    // Derive the expected size from the actual display so the check also passes on larger
+    // or HiDPI monitors instead of falsely demanding a full-resolution capture.
+    const sourceW = Math.round(display.w * display.dpr), sourceH = Math.round(display.h * display.dpr);
+    const scale = Math.min(1, 1920 / sourceW, 1080 / sourceH);
+    const expectedW = Math.round(sourceW * scale), expectedH = Math.round(sourceH * scale);
+    if (Math.abs(h.width - expectedW) > 2 || Math.abs(h.height - expectedH) > 2) fail(`Capture size ${h.width}x${h.height} does not match 1080p-capped display ${expectedW}x${expectedH}`);
     if (h.dropped > 0) fail(`Dropped frames: ${h.dropped}`);
 
     const before = new Set(fs.readdirSync(clipsDir));
@@ -295,7 +327,7 @@ async function waitForPng(before, timeoutMs = 15000) {
     if (!segsReady) fail('No complete rolling-buffer segments were produced (static desktop?)');
     const save = await ev('window.wicked.save().then(()=>"ok").catch(e=>"ERR:"+e.message)');
     if (save !== 'ok') fail(`Save failed: ${save}`);
-    const clip = await waitForFile(before);
+    const clip = await waitForNewFile(before, /^Wicked_.*\.mkv$/, { timeoutMs: 30000, minBytes: 1500, settleMs: 1000 });
     if (!clip) fail('No clip file appeared');
     const bytes = fs.statSync(clip).size;
     log(`saved: ${path.basename(clip)} (${bytes} bytes)`);
@@ -354,40 +386,64 @@ async function waitForPng(before, timeoutMs = 15000) {
       }
       return false;
     };
-    const runShot = async rectExpression => {
+    const runShot = async mode => {
       const beforePng = new Set(fs.readdirSync(clipsDir).filter(f => /^Wicked_Shot_.*\.png$/.test(f)));
-      const opened = await ev(`window.wicked.screenshot().then(()=>"ok").catch(e=>"ERR:"+e.message)`);
+      // Capture the real 'Screenshot saved' notice so clipboard state and crop size are
+      // checked without bypassing the selector's own commit() path.
+      await ev(`(()=>{try{window.__wcShotOff&&window.__wcShotOff()}catch{}window.__wcShotNotice=null;window.__wcShotOff=window.wicked.on('notice',n=>{if(n.title==='Screenshot saved')window.__wcShotNotice=n});return 'ok'})()`);
+      const opened = await ev(`(()=>{const b=document.getElementById('screenshotBtn');if(!b)return 'ERR:button missing';b.click();return 'ok'})()`);
       if (opened !== 'ok') return { error: `open: ${opened}` };
       const page = await screenshotTarget();
       if (!page) return { error: 'selector target did not open' };
       let conn = null;
       try {
-        conn = await attach(page);
+        conn = await createCdp(page);
         const ready = await conn.ev(`(async()=>{for(let i=0;i<50;i++){const f=document.getElementById('frame');if(f?.complete&&f.naturalWidth>0&&document.getElementById('dims').textContent)return 'ok';await new Promise(r=>setTimeout(r,100))}return 'ERR:frozen frame never loaded'})()`);
         if (ready !== 'ok') return { error: ready };
-        const raw = await conn.ev(`(async()=>{try{const f=await window.wicked.screenshotFrame();const r=await window.wicked.commitScreenshot(${rectExpression});window.wicked.cancelScreenshot();return JSON.stringify({ok:true,result:r})}catch(e){try{window.wicked.cancelScreenshot()}catch{}return JSON.stringify({ok:false,error:e.message})}})()`);
-        const parsed = JSON.parse(raw);
-        if (!parsed.ok) return { error: `commit: ${parsed.error}` };
-        const file = await waitForPng(beforePng);
+        if (mode === 'full') {
+          const clicked = await conn.ev(`(()=>{const b=document.getElementById('fullBtn');if(!b)return 'ERR:no full button';b.click();return 'ok'})()`);
+          if (clicked !== 'ok') return { error: clicked };
+        } else {
+          const rect = JSON.parse(await conn.ev(`JSON.stringify((()=>{const r=document.getElementById('frame').getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height}})())`));
+          const start = { x: Math.round(rect.left + 40), y: Math.round(rect.top + 40) };
+          const end = { x: Math.round(rect.left + Math.min(360, rect.width - 60)), y: Math.round(rect.top + Math.min(220, rect.height - 60)) };
+          await conn.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: start.x, y: start.y, button: 'left', buttons: 1, clickCount: 1 });
+          await conn.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: end.x, y: end.y, button: 'left', buttons: 1 });
+          await conn.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: end.x, y: end.y, button: 'left', buttons: 0, clickCount: 1 });
+        }
+        let notice = null;
+        for (let i = 0; i < 60; i++) {
+          notice = JSON.parse(await ev(`JSON.stringify(window.__wcShotNotice||null)`));
+          if (notice) break;
+          await sleep(200);
+        }
+        if (!notice) return { error: 'no Screenshot saved notice (selector commit did not run)' };
+        const m = String(notice.body || '').match(/(\d+)×(\d+) PNG/);
+        if (!m) return { error: `unexpected screenshot notice: ${notice.body}` };
+        const result = { copied: /copied to clipboard/.test(notice.body), width: +m[1], height: +m[2] };
+        const file = await waitForNewFile(beforePng, /^Wicked_Shot_.*\.png$/, { timeoutMs: 15000, minBytes: 64, settleMs: 400, pollMs: 400 });
         if (!file) return { error: 'no PNG file appeared' };
-        return { result: parsed.result, file, info: pngSize(file) };
+        const closed = await waitUntilNoSelector();
+        return { result, file, info: pngSize(file), closed };
       } finally {
         try { conn?.close(); } catch {}
+        try { await ev(`(()=>{try{window.__wcShotOff&&window.__wcShotOff()}catch{}return 'ok'})()`); } catch {}
       }
     };
-    const fullShot = await runShot('{x:0,y:0,width:f.width,height:f.height}');
+    const fullShot = await runShot('full');
     if (fullShot.error) fail(`Full screenshot failed: ${fullShot.error}`);
     log(`screenshot full: ${path.basename(fullShot.file)} ${fullShot.info.width}x${fullShot.info.height} copied=${fullShot.result.copied}`);
     if (!fullShot.result.copied) fail('Full screenshot was not copied to the clipboard');
     if (fullShot.info.width !== fullShot.result.width || fullShot.info.height !== fullShot.result.height) fail('Full screenshot PNG dimensions do not match the commit');
-    if (!await waitUntilNoSelector()) fail('Screenshot selector did not close after full capture');
+    if (!fullShot.closed) fail('Screenshot selector did not close after full capture');
 
-    const regionShot = await runShot('{x:12,y:12,width:Math.min(320,f.width-24),height:Math.min(180,f.height-24)}');
+    const regionShot = await runShot('region');
     if (regionShot.error) fail(`Region screenshot failed: ${regionShot.error}`);
     log(`screenshot region: ${path.basename(regionShot.file)} ${regionShot.info.width}x${regionShot.info.height} copied=${regionShot.result.copied}`);
     if (!regionShot.result.copied) fail('Region screenshot was not copied to the clipboard');
-    if (regionShot.result.width > fullShot.result.width || regionShot.result.height > fullShot.result.height) fail('Region crop was not smaller than the full frame');
+    if (regionShot.result.width >= fullShot.result.width || regionShot.result.height >= fullShot.result.height) fail('Pointer-drag region was not smaller than the full frame');
     if (regionShot.info.width !== regionShot.result.width || regionShot.info.height !== regionShot.result.height) fail('Region screenshot PNG dimensions do not match the crop');
+    if (!regionShot.closed) fail('Screenshot selector did not close after region capture');
     const stills = (await library()).filter(c => c.kind === 'still');
     if (!stills.some(c => c.name === path.basename(fullShot.file)) || !stills.some(c => c.name === path.basename(regionShot.file))) fail('Screenshots are missing from the library');
     log(`screenshot library: ${stills.length} still entries`);
@@ -430,7 +486,12 @@ async function waitForPng(before, timeoutMs = 15000) {
     if (final.restartCount > 0 || final.lastCrashReason) fail('Capture watchdog restarted or crashed');
 
     await ev('window.wicked.toggleCapture()');
-    await sleep(800);
+    // Stopping capture must reap the encoder and native audio helper. Killing only the
+    // Electron parent used to leave FFmpeg/WickedAudio processes behind on Windows.
+    // Poll instead of sampling once: the queued worker command and FFmpeg close are async.
+    const liveChildren = await waitForNoChildren(app.pid);
+    log(`child processes after stop: ${liveChildren.length ? liveChildren.join(', ') : 'none'}`);
+    if (liveChildren.length) fail(`Capture child processes survived stop: ${liveChildren.join(', ')}`);
 
     // Mic test is device-dependent: accept a real reading or a clear device error,
     // but never an exception/hang in the bridge itself.
@@ -453,7 +514,17 @@ async function waitForPng(before, timeoutMs = 15000) {
     process.exitCode = 1;
   } finally {
     try { cdp?.close(); } catch {}
-    if (app && app.exitCode === null) { app.kill(); await sleep(1200); if (app.exitCode === null) try { app.kill('SIGKILL'); } catch {} await sleep(600); }
+    let cleanupProblem = null;
+    if (app && app.exitCode === null) {
+      const children = childProcesses(app.pid);
+      app.kill(); await sleep(1200);
+      if (app.exitCode === null) try { app.kill('SIGKILL'); } catch {}
+      await sleep(600);
+      const survivors = children.filter(entry => processAlive(Number(entry.split(':')[0])));
+      for (const entry of survivors) { try { process.kill(Number(entry.split(':')[0]), 'SIGKILL'); } catch {} }
+      if (survivors.length) cleanupProblem = `forced cleanup of orphaned child processes: ${survivors.join(', ')}`;
+    }
     removeBase();
+    if (cleanupProblem) { console.error('SMOKE CLEANUP FAIL:', cleanupProblem); process.exitCode = 1; }
   }
 })();

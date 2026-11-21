@@ -10,9 +10,9 @@ directories:
 files:
   - "**/*"
   - "!**/*.md"
-
-asarUnpack:
-  - "**/node_modules/ffmpeg-static/**/*"
+  # Packaged builds always use extraResources/bin/ffmpeg.exe. The dev-only
+  # ffmpeg-static package is ~82 MB and must not ship inside app.asar.
+  - "!**/node_modules/ffmpeg-static/**/*"
 
 extraResources:
   - from: bin

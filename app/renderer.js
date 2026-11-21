@@ -23,8 +23,6 @@ const clipLength=c=>isStill(c)?'PNG':fmt(c?.duration);
 let favorites=new Set();try{favorites=new Set(JSON.parse(localStorage.getItem('wicked-clip-favorites')||'[]'))}catch{}
 function showToast(title,body=''){$('toastTitle').textContent=title;$('toastText').textContent=body;$('toast').classList.remove('invisible');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.add('invisible'),5800)}
 function switchTab(id){if(!views.includes(id))return;for(const name of views)$(name).classList.toggle('hidden',name!==id);for(const nav of document.querySelectorAll('.nav'))nav.classList.toggle('active',nav.dataset.tab===id);const sc=document.querySelector('.scroll-area');if(sc)sc.scrollTop=0;if(id==='library')refreshLibrary();if(id==='trash'){refreshTrash();refreshStorage()}if(id==='favorites')renderFavorites();if(id==='settings')refreshAudioDevices().catch(e=>showToast('Audio devices',msg(e)));if(id==='diagnostics')openDiagnostics().catch(e=>showToast('Diagnostics',msg(e)))}
-function qualityBitrate(s){let base=({efficient:8000000,balanced:14000000,high:22000000})[s.quality]||14000000;return Math.floor(base*({'720p':.65,'1080p':1,'1440p':1.55,native:1}[s.resolution]||1)*(s.fps===30?.7:1))}
-function captureConstraints(s){const dims=({'720p':[1280,720],'1080p':[1920,1080],'1440p':[2560,1440]})[s.resolution];const video={frameRate:{ideal:s.fps,max:s.fps}};if(dims){video.width={ideal:dims[0]};video.height={ideal:dims[1]}}return {audio:!['none','mic'].includes(s.audioMode),video}}
 function audioVisualState(s){if(!s?.settings)return;const capturing=!!s.recording;
   $('headerStatus').innerHTML='<i></i> '+(capturing?'INSTANT REPLAY ACTIVE':'REPLAY STANDBY');$('headerStatus').classList.toggle('online',capturing);
   $('sidebarEngine').textContent=capturing?'Replay active':'Ready to clip';$('sidebarDot').classList.toggle('online',capturing);$('bottomLed').classList.toggle('online',capturing);
@@ -166,7 +164,12 @@ async function selectClip(id){const c=clips.find(c=>c.id===id);if(!c)return;cons
   }catch(e){showToast(still?'Screenshot preview unavailable':'Video preview unavailable',msg(e))}}
 function toggleFavorite(){if(!selectedId)return;if(favorites.has(selectedId))favorites.delete(selectedId);else favorites.add(selectedId);persistFavorites();selectedData();renderFavorites();showToast(favorites.has(selectedId)?'Added to favorites':'Removed from favorites',titleOf(clips.find(c=>c.id===selectedId)))}
 async function renameClip(){if(!selectedId)return;const c=clips.find(x=>x.id===selectedId);if(!c)return;const bare=c.name.replace(/\.[^.]+$/,'');const name=prompt('Rename this clip (the file extension is kept):',bare);if(name===null)return;
-  try{const result=await window.wicked.renameClip(selectedId,name);showToast('Clip renamed',result.name);await refreshLibrary();await selectClip(selectedId)}catch(e){showToast('Rename failed',msg(e))}}
+  try{const result=await window.wicked.renameClip(selectedId,name);showToast('Clip renamed',result.name);
+    // The file on disk now has a new URL. Drop the cached preview before reselecting,
+    // otherwise selectClip() sees the same id/kind/src and keeps playing the old path.
+    previewRequest++;previewKind='';for(const id of ['homePreview','videoPreview','selectedMiniVideo']){const v=$(id);v.pause();v.removeAttribute('src');v.load()}
+    for(const id of ['homeStill','libraryStill','selectedMiniStill'])$(id).removeAttribute('src');
+    await refreshLibrary();await selectClip(selectedId)}catch(e){showToast('Rename failed',msg(e))}}
 const trimTime=t=>{const v=Math.round(Math.max(0,t)*10)/10,m=Math.floor(v/60),s=v-m*60;return `${m}:${s.toFixed(1).padStart(4,'0')}`};
 function trimClip(){return clips.find(c=>c.id===selectedId)}
 function trimTotal(){return Number(trimClip()?.duration)||0}
@@ -196,7 +199,8 @@ async function saveSettings(){try{const changes={audioDeviceId:$('settingsAudioD
 for(const nav of document.querySelectorAll('.nav'))nav.addEventListener('click',()=>switchTab(nav.dataset.tab));
 $('dismissToast').onclick=()=>$('toast').classList.add('invisible');
 $('bufferBtn').onclick=toggle;$('saveBtn').onclick=save;
-$('openSide').onclick=() =>window.wicked.side();$('openSide2').onclick=() =>window.wicked.side();
+const showSide=()=>window.wicked.side().catch(e=>showToast('Side panel failed',msg(e)));
+$('openSide').onclick=showSide;$('openSide2').onclick=showSide;
 $('screenshotBtn').onclick=()=>window.wicked.screenshot().catch(e=>showToast('Screenshot failed',msg(e)));
 $('quickLibrary').onclick=()=>switchTab('library');$('viewAllClips').onclick=()=>switchTab('library');$('openLibraryFromDetails').onclick=()=>switchTab('library');
 $('jumpHotkeys').onclick=()=>switchTab('hotkeys');$('jumpQuality').onclick=()=>switchTab('settings');$('openMainSettings').onclick=()=>switchTab('settings');
@@ -217,17 +221,18 @@ $('captureSource').onchange=async ev=>{const selected=ev.target.selectedOptions[
 for(const b of $('durationButtons').querySelectorAll('button'))b.onclick=()=>duration(b.dataset.seconds);
 $('replayRange').addEventListener('input',e=>{const seconds=Number(e.target.value);$('durationDisplay').textContent=fmt(seconds);$('rangeLabel').textContent='Last '+fmt(seconds)+' selected';$('durationNote').textContent='Release the slider to set your next clip duration.'});
 $('replayRange').addEventListener('change',e=>duration(e.target.value));
-$('saveSettings').onclick=saveSettings;$('chooseFolder').onclick=async()=>{const p=await window.wicked.chooseFolder();if(p){updateState(await window.wicked.settings({output:p}));showToast('Save folder changed',p)}};
-$('openFolder').onclick=()=>window.wicked.openFolder();$('exportBtn').onclick=()=>exportClip('mp4');$('exportGifBtn').onclick=()=>exportClip('gif');$('exportVerticalBtn').onclick=()=>exportClip('vertical');$('batchExportBtn').onclick=batchExport;$('selectAllClips').onchange=e=>{for(const c of visibleClips()){if(e.target.checked)batchSelected.add(c.id);else batchSelected.delete(c.id)}renderLibrary()};$('clipSearch').addEventListener('input',e=>{libraryQuery=e.target.value;renderLibrary()});$('clipSort').addEventListener('change',e=>{librarySort=e.target.value;renderLibrary()});$('trimEnable').onchange=paintTrim;$('trimStart').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('trimEnd').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('updateBtn').onclick=checkUpdates;window.wicked.on('update',paintUpdate);window.wicked.updateStatus().then(paintUpdate).catch(()=>{});$('joinDiscord').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>showToast('Could not open Discord',msg(e)));
+$('saveSettings').onclick=saveSettings;$('chooseFolder').onclick=async()=>{try{const p=await window.wicked.chooseFolder();if(p){updateState(await window.wicked.settings({output:p}));showToast('Save folder changed',p)}}catch(e){showToast('Could not change save folder',msg(e))}};
+const openFolder=()=>window.wicked.openFolder().catch(e=>showToast('Could not open clip folder',msg(e)));
+$('openFolder').onclick=openFolder;$('exportBtn').onclick=()=>exportClip('mp4');$('exportGifBtn').onclick=()=>exportClip('gif');$('exportVerticalBtn').onclick=()=>exportClip('vertical');$('batchExportBtn').onclick=batchExport;$('selectAllClips').onchange=e=>{for(const c of visibleClips()){if(e.target.checked)batchSelected.add(c.id);else batchSelected.delete(c.id)}renderLibrary()};$('clipSearch').addEventListener('input',e=>{libraryQuery=e.target.value;renderLibrary()});$('clipSort').addEventListener('change',e=>{librarySort=e.target.value;renderLibrary()});$('trimEnable').onchange=paintTrim;$('trimStart').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('trimEnd').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('updateBtn').onclick=checkUpdates;window.wicked.on('update',paintUpdate);window.wicked.updateStatus().then(paintUpdate).catch(()=>{});$('joinDiscord').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>showToast('Could not open Discord',msg(e)));
 for(const b of $('qualityPresets').querySelectorAll('button'))b.onclick=()=>applyPreset(b.dataset.preset);
 $('copyDiagnostics').onclick=copyDiagnostics;$('runDiagTest').onclick=runDiagTest;
-$('diagOpenFolder').onclick=()=>window.wicked.openFolder();$('diagDiscord').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>showToast('Could not open Discord',msg(e)));
+$('diagOpenFolder').onclick=openFolder;$('diagDiscord').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>showToast('Could not open Discord',msg(e)));
 window.wicked.on('health',renderHealth);
 $('openSelected').onclick=()=>selectedId&&window.wicked.showClip(selectedId);$('renameSelected').onclick=renameClip;
 $('bookmarkClipBtn').onclick=async()=>{if(!selectedId)return;try{const t=Number($('videoPreview').currentTime)||0;await window.wicked.bookmarkClip(selectedId,t);showToast('Bookmark added',`Marker dropped at ${fmt(t)} on this clip.`);await refreshLibrary()}catch(e){showToast('Bookmark failed',msg(e))}};
 $('highlightsBtn').onclick=async()=>{if(!selectedId)return;try{showToast('Analyzing audio','Scanning your saved clip for possible loud moments.');const marks=await window.wicked.highlights(selectedId);showToast('Highlight scan complete',`${marks.length} possible moments marked.`);await refreshLibrary()}catch(e){showToast('Highlight scan failed',msg(e))}};
 $('deleteSelected').onclick=async()=>{if(!selectedId)return;try{await window.wicked.trashClip(selectedId);favorites.delete(selectedId);persistFavorites();selectedId=null;previewRequest++;$('demoScene').style.display='block';showToast('Moved to Recently Deleted','You can restore this clip from the Trash tab.');await refreshLibrary();await refreshTrash()}catch(e){showToast('Could not move clip to trash',msg(e))}};
-$('deleteForever').onclick=async()=>{if(selectedId&&await window.wicked.deleteClip(selectedId)){favorites.delete(selectedId);persistFavorites();selectedId=null;previewRequest++;$('demoScene').style.display='block';await refreshLibrary();await refreshTrash()}};
+$('deleteForever').onclick=async()=>{if(!selectedId)return;try{if(!await window.wicked.deleteClip(selectedId))return;favorites.delete(selectedId);persistFavorites();selectedId=null;previewRequest++;$('demoScene').style.display='block';showToast('Deleted permanently','The clip file was removed from disk.');await refreshLibrary();await refreshTrash()}catch(e){showToast('Could not delete clip',msg(e))}};
 $('copyImage').onclick=copyClipImage;$('copyLink').onclick=copyClipLink;
 $('emptyTrash').onclick=async()=>{try{await window.wicked.trashEmpty();showToast('Trash emptied','Those clip files were permanently removed.');await refreshTrash();await refreshStorage()}catch(e){showToast('Could not empty trash',msg(e))}};
 $('refreshStorage').onclick=refreshStorage;$('micTestBtn').onclick=testMic;
@@ -235,5 +240,3 @@ for(const [id,action]of [['minimize','minimize'],['maximize','maximize'],['hide'
 window.wicked.on('state',updateState);window.wicked.on('notice',x=>{if(!x.quiet)showToast(x.title,x.body)});window.wicked.on('library',x=>{clips=x;renderLibrary()});window.wicked.on('trash',x=>{trashItems=Array.isArray(x)?x:[];renderTrash();refreshStorage()});window.wicked.on('show-tab',switchTab);
 window.wicked.on('progress',x=>{$('exportProgress').classList.remove('hidden');$('progressLabel').textContent=x.label;$('progressBar').style.width=(x.value||0)+'%'});
 (async()=>{try{updateState(await window.wicked.state());$('discordSize').value=String(state.settings.discordMB);$('settingsMaxClips').value=String(state.settings.maxClips??50);await refreshSources();await refreshAudioDevices();await refreshLibrary();await refreshTrash();}catch(e){showToast('Wicked Clips startup problem',msg(e))}})();
-
-window.wicked.on('ui-suspended',()=>{for(const video of document.querySelectorAll('video')){video.pause();video.removeAttribute('src');video.load()}for(const image of document.querySelectorAll('.still-preview,.mini-still'))image.removeAttribute('src')});

@@ -703,3 +703,74 @@ Commit: `e273fda`
 | `dist/win-unpacked/resources/app.asar` | `9E3C74C6EB65FB2A7B6D6FF474FCEFB95BADC8F10B94A5D293E54972C741707A` |
 | `dist-packed/app.asar` (hot-swap ASAR) | `F096AB89AD6FD51005A11CB6F5BA351B5E6B2E423FC12CDBA107A2E7378386F9` |
 
+## Full bug/redundancy audit + error sweep (2026-11-21)
+
+A final read-only audit across main, capture, UI, packaging and tooling found
+and fixed additional correctness defects. No features were removed; no new
+background timers, global hooks, autostart entries or dependencies were added.
+
+### Fixed
+
+1. **Capture worker commands could interleave.** `capture.js` now serializes all
+   `capture-command` messages through `commandQueue`, so reconfigure/toggle/restart
+   cannot race inside `stop()`/`start()` and silently drop one another.
+2. **Old encoders could corrupt live capture state.** FFmpeg `error`/`close` now
+   clear `recording`/`engine` only when the exiting process is the current engine.
+3. **Restart budget could strand pending requests.** Pending captures are rejected
+   before the restart-limit bailout, timed-out requests remove their exact queued
+   command object, and overload restarts converge instead of leaving stale state.
+4. **Queued saves could lose their segment folder.** The session directory is held
+   before a save is queued. Session cleanup now uses an `AbortController`: if a hold
+   appears while removal is in flight, the removal aborts and re-arms cleanup after
+   release instead of deleting segments or leaking the directory.
+5. **Queued saves used the wrong replay window.** Save time is frozen at request
+   time for segment selection, bookmark markers and clip creation; a delayed job no
+   longer pulls in later footage or misattributes bookmarks.
+6. **Bad audio devices created orphan session folders.** The selected output is
+   validated before `session_N` is created.
+7. **Side-panel FPS selector collided with the health HUD.** The health readout keeps
+   `id="sideFps"`; the configuration select is now `id="sideFpsSelect"` with all refs
+   updated.
+8. **Export Recent ignored the selected clip and misapplied trim.** The side panel
+   tracks the actual latest export target and only applies trim controls to the
+   selected clip.
+9. **Screenshot selector races.** Esc/Cancel is blocked while a commit is in flight,
+   `pointercancel` drops the pending one-shot `pointerup` listener, and a main-process
+   `screenshotCommitting` guard prevents blur from destroying the selector before the
+   commit reply arrives.
+10. **Unhandled renderer promises.** Side-panel, folder-open and folder-picker calls
+    now report failures instead of leaking rejected promises.
+11. **Dead code removed.** Unused bitrate/constraint helpers, stale event allowlist
+    entries, a dead listener and unused CSS were removed; `sha256` hashing is shared.
+12. **Packaging slimmed.** Dev-only `ffmpeg-static` is excluded from the ASAR; the
+    packaged app still uses `resources/bin/ffmpeg.exe`.
+13. **Smoke harness hardened.** Real minimize state, real dashboard Screenshot button,
+    pointer-drag region capture, display-derived capture size, child-process cleanup,
+    per-PID temp/debug ports, shared CDP helpers, and CDP deadlines prevent silent
+    hangs and false failures.
+
+### Verification
+
+- `node --check` clean on all app/tool sources; `git diff --check` clean.
+- `npm run verify`: all guards OK, including 18 new audit guards.
+- `npm run pack` / `npm run dist`: OK (Electron 45.2.3, electron-builder 26.18.0).
+- Packaged build: three consecutive `npm run smoke` runs passed after the final
+  fixes (two back-to-back after the harness deadline change), each with 0 app,
+  renderer and console errors, 0 dropped frames, 0 restarts, H.264 decode OK,
+  one buffer session after reconfigures, no surviving child processes, and both
+  full-screen and pointer-drag PNG screenshots.
+- Elevated silent NSIS reinstall (exit 0); installed ASAR byte-identical to the
+  freshly built ASAR. Installed ASAR contains no `ffmpeg-static` files.
+- Installed build `npm run smoke`: **SMOKE PASS** with the same minimize, capture,
+  screenshot and stability coverage; 0 app/renderer/console errors.
+- Desktop shortcut still targets `C:\Program Files\Wicked Clips\Wicked Clips.exe`;
+  no Wicked Clips, FFmpeg or WickedAudio processes remained after final checks.
+
+Commit: `2acd71a`
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `D30174D93EFA1B14FD81123F937F83302EAC3064C273CDEC9D3AAE22E30A3D5A` |
+| `dist/win-unpacked/resources/app.asar` | `A0B1C8E1B06EFDDD2A3EB29E28CB15AFE20C38098747536BF4C6056C281BF373` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `B73BC07829A45341B91D6619ADE11F496ACA0A9876402951F0165E2292E98760` |
+

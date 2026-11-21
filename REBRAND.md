@@ -774,3 +774,68 @@ Commit: `2acd71a`
 | `dist/win-unpacked/resources/app.asar` | `A0B1C8E1B06EFDDD2A3EB29E28CB15AFE20C38098747536BF4C6056C281BF373` |
 | `dist-packed/app.asar` (hot-swap ASAR) | `B73BC07829A45341B91D6619ADE11F496ACA0A9876402951F0165E2292E98760` |
 
+## Screenshot v2, favicon, gaming/performance and guaranteed exit (2026-11-21)
+
+Code commit: `d3bffd0`
+
+### Added / improved
+
+1. **Snipping Tool-like screenshot controls.** Region, full-screen and window
+   capture; delayed recapture; magnifier and coordinate readout; resize handles;
+   pen/highlighter/eraser annotation with undo; and a review bar with Copy,
+   Save and Copy & Save. The selector still draws over a frozen desktop frame,
+   so the overlay is never baked into a saved PNG.
+2. **Bundled OCR.** `tesseract.js@7.0.0` plus `app/tessdata/eng.traineddata.gz`,
+   with the full worker dependency tree unpacked by `pack-asar.js`. The OCR
+   worker is session-scoped and torn down when the selector closes.
+3. **Working global screenshot hotkeys.** `Super+Shift+S` remains the primary
+   request; Windows 11 reserves it, so the approved reliable fallback
+   `Control+Shift+Alt+S` is registered and reported as **Active**.
+4. **Favicon.** Both `index.html` and `screenshot.html` now reference the
+   branded `assets/icon.ico`.
+5. **Guaranteed screenshot exit.** An always-visible toolbar **✕ Exit** button
+   calls `cancelScreenshot()` directly, a single Escape always exits screenshot
+   mode even mid-commit, the hotkey/button is a true toggle, and a main-process
+   `before-input-event` backstop works even if selector JavaScript is wedged.
+   A ready watchdog, bounded capture/window-list/commit/OCR calls and an
+   unconditional cancel handler prevent a stuck hidden selector.
+6. **Game Mode.** A settings toggle, tray item and `Control+Shift+Alt+G`
+   hotkey pause the replay buffer, silence notifications/toasts/sounds, hide
+   the side panel, release every global hotkey except the resume key, and then
+   restore the exact pre-pause buffer state. It also stops the capture worker
+   from auto-starting while active.
+7. **Lower idle and gaming cost.** The side panel now uses `showInactive()` and
+   ordinary topmost instead of stealing focus or `screen-saver` topmost;
+   capture chunks moved from 500 ms to 1 s, health polling from 1 s to 2 s,
+   side-panel polling from 8 s to 15 s, and defaults to 720p/30/efficient.
+   The hidden capture renderer keeps the throttling overrides it needs to stay
+   punctual; Game Mode is the switch that actually stops work during a game.
+   Smoke cleanup now kills the whole Electron process tree on every path.
+8. **QA guards.** `verify.js` locks in the new screenshot, OCR, unpack, favicon,
+   exit, watchdog, Game Mode and performance contracts. `smoke.js` verifies the
+   Exit button, OCR, repeat capture, annotations, window picker, Game Mode
+   pause/resume and clean child-process teardown.
+
+### Verification
+
+- `node --check` clean on all app/tool sources; `git diff --check` clean.
+- `npm run verify`: all guards OK.
+- `npm run pack` and `npm run dist`: OK with Electron 45.2.3, electron-builder
+  26.18.0, `@electron/asar` 4.3.2, FFmpeg 6.1.1 and Node v26.13.1.
+- Three consecutive non-overlapping packaged `npm run smoke` runs: **SMOKE PASS**
+  each, including screenshot Exit/OCR/timer/window/annotation coverage and Game
+  Mode pause/resume; 0 app, renderer and console errors; no surviving processes.
+- Elevated silent NSIS reinstall: exit `0`; installed ASAR byte-identical to
+  the built ASAR; desktop shortcut still targets
+  `C:\Program Files\Wicked Clips\Wicked Clips.exe`.
+- Installed build `npm run smoke`: **SMOKE PASS** with the same coverage;
+  0 app/renderer/console errors and no Wicked, FFmpeg or WickedAudio survivors.
+- Hotkey status in the packaged/installed smoke run: `Super+Shift+S` is
+  `Reserved by Windows or another app`; `Control+Shift+Alt+S` is `Active`.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `E4E1A6351F79A0CAF7388696A63CAA376CE49C62E4FF412849089D3B90B41F16` |
+| `dist/win-unpacked/resources/app.asar` | `D1E50D610AD49DDD4B5B9621CF82BFB37207FC21F6FA623B7E59BE757E2F8DC0` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `02b9a10d4f718e3863b3b2647a74a577dacbe9e38341925d02f2d37095eb59e4` |
+

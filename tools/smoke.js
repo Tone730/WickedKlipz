@@ -121,8 +121,8 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
       try { socket.send(JSON.stringify({ id, method, params })); }
       catch (e) { clearTimeout(timer); pending.delete(id); rej(e); }
     });
-    const ev = async expr => {
-      const o = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    const ev = async (expr, timeoutMs = 60000) => {
+      const o = await call('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }, timeoutMs);
       if (o.exceptionDetails) throw new Error(JSON.stringify(o.exceptionDetails.exception));
       return o.result.value;
     };
@@ -398,7 +398,12 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
       let conn = null;
       try {
         conn = await createCdp(page);
-        const ready = await conn.ev(`(async()=>{for(let i=0;i<50;i++){const f=document.getElementById('frame');if(f?.complete&&f.naturalWidth>0&&document.getElementById('dims').textContent)return 'ok';await new Promise(r=>setTimeout(r,100))}return 'ERR:frozen frame never loaded'})()`);
+        // A target can disappear mid-attach after the previous selector closes. Use a
+        // short deadline here so the caller can cleanly reopen instead of hanging 60s.
+        let ready;
+        try {
+          ready = await conn.ev(`(async()=>{for(let i=0;i<50;i++){const f=document.getElementById('frame');if(f?.complete&&f.naturalWidth>0&&document.getElementById('dims').textContent)return 'ok';await new Promise(r=>setTimeout(r,100))}return 'ERR:frozen frame never loaded'})()`, 8000);
+        } catch (e) { return { error: `selector not responsive: ${e.message}` }; }
         if (ready !== 'ok') return { error: ready };
         if (mode === 'full') {
           const clicked = await conn.ev(`(()=>{const b=document.getElementById('fullBtn');if(!b)return 'ERR:no full button';b.click();return 'ok'})()`);
@@ -411,6 +416,9 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
           await conn.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: end.x, y: end.y, button: 'left', buttons: 1 });
           await conn.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: end.x, y: end.y, button: 'left', buttons: 0, clickCount: 1 });
         }
+        // v2: selection now opens a review bar; nothing is saved until it is confirmed.
+        const confirmed = await conn.ev(`(async()=>{for(let i=0;i<50;i++){const b=document.getElementById('reviewDone');if(b&&!document.getElementById('review').classList.contains('hidden')){b.click();return 'ok'}await new Promise(r=>setTimeout(r,100))}return 'ERR:review bar never appeared'})()`);
+        if (confirmed !== 'ok') return { error: confirmed };
         let notice = null;
         for (let i = 0; i < 60; i++) {
           notice = JSON.parse(await ev(`JSON.stringify(window.__wcShotNotice||null)`));
@@ -430,14 +438,29 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
         try { await ev(`(()=>{try{window.__wcShotOff&&window.__wcShotOff()}catch{}return 'ok'})()`); } catch {}
       }
     };
-    const fullShot = await runShot('full');
+    const runShotWithRetry = async mode => {
+      let last = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        last = await runShot(mode);
+        if (!last.error) return last;
+        // Only retry transient selector-attach races; real capture/commit failures must
+        // still fail the run. Cancel defensively so a hidden selector cannot be reused.
+        if (attempt === 3 || !/selector target did not open|selector not responsive|frozen frame never loaded|review bar never appeared/.test(last.error)) break;
+        log(`screenshot ${mode}: retrying after transient selector error (${last.error})`);
+        try { await ev(`window.wicked.cancelScreenshot()`); } catch {}
+        await waitUntilNoSelector();
+        await sleep(400);
+      }
+      return last;
+    };
+    const fullShot = await runShotWithRetry('full');
     if (fullShot.error) fail(`Full screenshot failed: ${fullShot.error}`);
     log(`screenshot full: ${path.basename(fullShot.file)} ${fullShot.info.width}x${fullShot.info.height} copied=${fullShot.result.copied}`);
     if (!fullShot.result.copied) fail('Full screenshot was not copied to the clipboard');
     if (fullShot.info.width !== fullShot.result.width || fullShot.info.height !== fullShot.result.height) fail('Full screenshot PNG dimensions do not match the commit');
     if (!fullShot.closed) fail('Screenshot selector did not close after full capture');
 
-    const regionShot = await runShot('region');
+    const regionShot = await runShotWithRetry('region');
     if (regionShot.error) fail(`Region screenshot failed: ${regionShot.error}`);
     log(`screenshot region: ${path.basename(regionShot.file)} ${regionShot.info.width}x${regionShot.info.height} copied=${regionShot.result.copied}`);
     if (!regionShot.result.copied) fail('Region screenshot was not copied to the clipboard');
@@ -447,6 +470,81 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
     const stills = (await library()).filter(c => c.kind === 'still');
     if (!stills.some(c => c.name === path.basename(fullShot.file)) || !stills.some(c => c.name === path.basename(regionShot.file))) fail('Screenshots are missing from the library');
     log(`screenshot library: ${stills.length} still entries`);
+
+    // Screenshot v2: approved hotkey, timer recapture, window picker, annotation and OCR.
+    const hotkeyInfo = JSON.parse(await ev(`(async()=>{const s=await window.wicked.state();return JSON.stringify({key:s.settings.screenshotHotkey,alt:s.settings.screenshotFallbackHotkey,status:s.hotkeyStatuses?.Screenshot||'missing',altStatus:s.hotkeyStatuses?.['Screenshot (Alt)']||'missing'})})()`));
+    log(`screenshot hotkey: ${hotkeyInfo.key} status=${hotkeyInfo.status} | alt=${hotkeyInfo.alt} status=${hotkeyInfo.altStatus}`);
+    if (hotkeyInfo.key !== 'Super+Shift+S') fail('Screenshot hotkey default changed');
+    if (hotkeyInfo.alt !== 'Control+Shift+Alt+S') fail('Screenshot fallback hotkey default changed');
+    if (hotkeyInfo.altStatus !== 'Active') fail(`Screenshot fallback hotkey did not register: ${hotkeyInfo.altStatus}`);
+    let conn2 = null;
+    try {
+      const opened = await ev(`(()=>{const b=document.getElementById('screenshotBtn');if(!b)return 'ERR';b.click();return 'ok'})()`);
+      if (opened !== 'ok') fail('Could not reopen selector for v2 checks');
+      const page = await screenshotTarget();
+      if (!page) fail('v2 selector target did not open');
+      conn2 = await createCdp(page);
+      const ready = await conn2.ev(`(async()=>{for(let i=0;i<60;i++){const f=document.getElementById('frame');if(f?.complete&&f.naturalWidth>0)return 'ok';await new Promise(r=>setTimeout(r,100))}return 'ERR'})()`);
+      if (ready !== 'ok') fail('v2 selector never loaded its frame');
+      // An always-visible Exit control must exist in the toolbar in every state.
+      const exitBtn = await conn2.ev(`(()=>{const b=document.getElementById('exitBtn');return b&&/Exit/.test(b.textContent)?'ok':'ERR'})()`);
+      if (exitBtn !== 'ok') fail('Screenshot Exit button is missing');
+      // Timer: recapture must replace the frozen frame with a fresh one.
+      const refreshed = await conn2.ev(`(async()=>{const f=document.getElementById('frame'),before=Number(f.dataset.recaptures||0);document.getElementById('timerBtn').click();for(let i=0;i<150;i++){await new Promise(r=>setTimeout(r,100));if(f.complete&&f.naturalWidth>0&&Number(f.dataset.recaptures||0)>before)return 'ok'}return 'ERR:frame did not refresh'})()`);
+      if (refreshed !== 'ok') fail(`Timer recapture failed: ${refreshed}`);
+      log('screenshot timer: frame refreshed');
+      // Window mode must enumerate real windows.
+      await conn2.ev(`document.getElementById('modeWindow').click()`);
+      const windowCount = await conn2.ev(`(async()=>{for(let i=0;i<80;i++){if(!document.getElementById('windowPicker').classList.contains('hidden'))break;await new Promise(r=>setTimeout(r,100))}return document.querySelectorAll('#wpGrid .wp-card').length})()`);
+      log(`screenshot windows: ${windowCount} listed`);
+      if (windowCount < 1) fail('Window picker listed no windows');
+      // Region + annotation: a pen stroke must paint pixels onto the annotation layer.
+      // The drag is retried because a transient focus change can swallow the first gesture.
+      let a = null, b = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await conn2.ev(`document.getElementById('modeRegion').click()`);
+        const r2 = JSON.parse(await conn2.ev(`JSON.stringify((()=>{const r=document.getElementById('frame').getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height}})())`));
+        a = { x: Math.round(r2.left + 420), y: Math.round(r2.top + 260) };
+        b = { x: Math.round(r2.left + Math.min(820, r2.width - 60)), y: Math.round(r2.top + Math.min(500, r2.height - 60)) };
+        await conn2.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: 1, clickCount: 1 });
+        await conn2.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: b.x, y: b.y, button: 'left', buttons: 1 });
+        await conn2.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
+        const ready = await conn2.ev(`(()=>{const rev=document.getElementById('review'),c=document.getElementById('annotCanvas');return !rev.classList.contains('hidden')&&c.width>0&&c.height>0?'ok':'wait'})()`);
+        if (ready === 'ok') break;
+      }
+      const canvasReady = await conn2.ev(`(()=>{const rev=document.getElementById('review'),c=document.getElementById('annotCanvas');return !rev.classList.contains('hidden')&&c.width>0&&c.height>0?'ok':'ERR:no review canvas'})()`);
+      if (canvasReady !== 'ok') fail(canvasReady);
+      await conn2.ev(`document.getElementById('toolPen').click()`);
+      await conn2.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x + 30, y: a.y + 30, button: 'left', buttons: 1, clickCount: 1 });
+      await conn2.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: b.x - 30, y: b.y - 30, button: 'left', buttons: 1 });
+      await conn2.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x - 30, y: b.y - 30, button: 'left', buttons: 0, clickCount: 1 });
+      const painted = await conn2.ev(`(()=>{const c=document.getElementById('annotCanvas'),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;for(let i=3;i<d.length;i+=4){if(d[i]>0)return 'ok'}return 'ERR:no pixels'})()`);
+      if (painted !== 'ok') fail('Annotation stroke did not paint');
+      log('screenshot annotation: stroke painted');
+      // OCR must actually recognize text from a generated image in the packaged build.
+      const ocr = await conn2.ev(`(async()=>{const c=document.createElement('canvas');c.width=620;c.height=150;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,620,150);x.fillStyle='#000';x.font='bold 46px Arial';x.fillText('WICKED OCR 123',45,95);try{return await window.wicked.screenshotOcr(c.toDataURL('image/png'))}catch(e){return 'ERR:'+e.message}})()`);
+      log(`screenshot OCR: ${String(ocr).slice(0, 70).replace(/\s+/g, ' ')}`);
+      if (String(ocr).startsWith('ERR:')) fail(`OCR failed: ${ocr}`);
+      if (!/wicked|ocr|123/i.test(String(ocr))) fail(`OCR did not read the test image: ${ocr}`);
+      // The toolbar Exit button must dismiss the selector even from the OCR state.
+      await conn2.ev(`document.getElementById('exitBtn').click()`);
+      await sleep(400);
+      if (await screenshotTarget()) fail('Screenshot Exit button did not close the selector');
+      log('screenshot exit: toolbar button closed the selector');
+    } finally {
+      // A confirmed commit already destroys the selector. Calling into that destroyed
+      // renderer would leave the CDP request pending forever and crash the run after
+      // SMOKE PASS, so only cancel when the target still exists, with a short deadline.
+      try {
+        if (await screenshotTarget()) {
+          await conn2.call('Runtime.evaluate', {
+            expression: `window.wicked.cancelScreenshot()`, awaitPromise: true, returnByValue: true
+          }, 4000);
+        }
+      } catch {}
+      try { conn2?.close(); } catch {}
+      await waitUntilNoSelector();
+    }
 
     const soundToggle = await ev(`window.wicked.settings({soundAlerts:false}).then(s=>s.settings.soundAlerts===false?window.wicked.settings({soundAlerts:true}).then(r=>r.settings.soundAlerts===true?'OK':'ERR:not restored'):'ERR:not disabled')`);
     if (soundToggle !== 'OK') fail(soundToggle);
@@ -480,6 +578,21 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
     const sessions = sessionDirs();
     log(`buffer sessions after 3 reconfigures: ${sessions.length}`);
     if (sessions.length > 1) fail(`Rolling-buffer session dirs leaked: ${sessions.join(', ')}`);
+
+    // Game Mode must stop the replay buffer, release every global key except its own
+    // resume key, and then restore both when toggled back off.
+    const gm = JSON.parse(await ev(`window.wicked.settings({gameMode:true}).then(s=>JSON.stringify({on:s.settings.gameMode,statuses:Object.values(s.hotkeyStatuses||{})}))`));
+    if (!gm.on) fail('Game Mode did not turn on');
+    if (!gm.statuses.some(v => /Paused in Game Mode/.test(v))) fail('Game Mode did not release global shortcuts');
+    const gmStopped = await ev(`(async()=>{for(let i=0;i<80;i++){const s=await window.wicked.state();if(!s.recording)return 'ok';await new Promise(r=>setTimeout(r,100))}return 'ERR:buffer still running'})()`);
+    if (gmStopped !== 'ok') fail(gmStopped);
+    await ev(`window.wicked.settings({gameMode:false})`);
+    const gmResumed = await ev(`(async()=>{for(let i=0;i<100;i++){const s=await window.wicked.state();if(s.recording)return 'ok';await new Promise(r=>setTimeout(r,100))}return 'ERR:buffer did not resume'})()`);
+    if (gmResumed !== 'ok') {
+      const gmDebug = await ev(`window.wicked.state().then(s=>JSON.stringify({recording:s.recording,restartCount:s.restartCount,lastCrashReason:s.lastCrashReason,captureHealth:s.captureHealth,audioBackend:s.audioBackend,source:s.settings.captureSourceName,resolution:s.settings.resolution,fps:s.settings.fps}))`);
+      fail(`${gmResumed} | ${gmDebug}`);
+    }
+    log('game mode: paused buffer, released hotkeys, resumed cleanly');
 
     const final = await state();
     log(`stability: restarts=${final.restartCount} crash=${JSON.stringify(final.lastCrashReason)} audioActive=${final.audioActive}`);
@@ -517,6 +630,10 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
     let cleanupProblem = null;
     if (app && app.exitCode === null) {
       const children = childProcesses(app.pid);
+      // Node's child.kill() only signals the main process. Electron renderers and the GPU
+      // helper are separate Wicked Clips.exe children and can survive as orphans, so kill
+      // the whole tree explicitly on both success and failure paths.
+      try { execFileSync('taskkill', ['/PID', String(app.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
       app.kill(); await sleep(1200);
       if (app.exitCode === null) try { app.kill('SIGKILL'); } catch {}
       await sleep(600);

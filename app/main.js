@@ -5,11 +5,12 @@ const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotk
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 app.setAppUserModelId('com.wickeddevelopment.clips');
-// Performance switches: keep the hidden capture worker painting, keep compositing on the GPU and
-// stop the Windows occlusion heuristic from throttling always-on-top / hidden windows.
+// The capture worker is an intentionally hidden renderer: Windows sees it as occluded
+// even while it is recording. These switches keep that ONE renderer alive and on time;
+// they are not a general "run everything fast" hack. Interactive UI windows are closed
+// when hidden, the side panel no longer steals focus or uses screen-saver topmost, and
+// Game Mode stops the worker entirely, so there is no idle cost during a game.
 app.commandLine.appendSwitch('disable-features','CalculateNativeWinOcclusion');
-// Keep the hidden MediaRecorder renderer and the side panel at full speed even
-// when they are covered by a game or minimized by the user.
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('enable-zero-copy');
@@ -44,13 +45,17 @@ function ffmpegPath(){if(app.isPackaged&&process.platform==='win32')return path.
 function verifyFFmpeg(){const bin=ffmpegPath();if(!bin||!fs.existsSync(bin))throw Error('Bundled FFmpeg could not be located. Rebuild the installer with BUILD_WINDOWS_INSTALLER.bat. The recorder never needs OBS or a separate FFmpeg installation.');return bin}
 let settings={...DEFAULT_SETTINGS},clips=[],win=null,captureWin=null,captureReady=false,side=null,toast=null,tray=null,shouldQuit=false;
 // The screenshot selector is a short-lived, full-display window fed by one frozen frame.
-// It never opens a live capture stream and never installs a global input hook.
-let screenshotWin=null,screenshotFrame=null,screenshotBusy=false,screenshotCommitting=false;
+// It never opens a live capture stream. The only global hook is the user-configurable
+// screenshot hotkey, approved for this build; all selector controls stay inside the window.
+let screenshotWin=null,screenshotFrame=null,screenshotBusy=false,screenshotCommitting=false,screenshotSuspended=false,screenshotReadyTimer=null;
 // Fire-and-forget capture commands issued before the hidden worker has finished loading
 // are queued here and flushed when it announces capture-ready. Without this, an early
 // preset click or Save Replay from the tray is delivered to a document with no listener.
 const pendingCaptureCommands=[];
 let recording=false,engine=null,liveSource='',audioActive=false,processing=false,queue=Promise.resolve(),hotkeyStatuses={},savedLocks=new Set(),saveTasks=0;
+// Game Mode restores the buffer's real pre-pause state, not just autoStart: a user who
+// manually started replay with auto-start disabled expects it back after resuming.
+let gameModeResumeCapture=false;
 // Telemetry, in-session bookmarks and auto-restart bookkeeping for the health/reliability pass.
 let captureHealth={},bookmarks=[],restartLog=[],restartCount=0,lastCrashReason='';
 const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','WickedAudio.exe'):path.join(__dirname,'native','WickedAudio','publish','WickedAudio.exe');
@@ -60,13 +65,37 @@ function send(channel,data){for(const target of [win,side])if(target&&!target.is
 // Fire-and-forget command to the hidden capture worker (used for the save chime).
 function captureCommand(payload){if(captureWin&&!captureWin.isDestroyed()&&!captureWin.webContents.isDestroyed())try{captureWin.webContents.send('capture-command',payload)}catch{}}
 function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath())),captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,presets:QUALITY_PRESETS}}
-function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`)}
+function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${gameModeActive()?'GAME MODE • paused':`${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`}`)}
+// Game Mode is a deliberate, one-click "get out of my game" state: it stops the rolling
+// buffer, silences every toast/notification, releases global hotkeys (so game keys are
+// never intercepted) and keeps the side panel out of the way. It is fully reversible.
+const gameModeActive=()=>!!settings.gameMode;
+function requestCaptureStop(){try{dispatchCapture({action:'stop'})}catch(e){notice('Capture control failed',error(e))}}
+function requestCaptureStart(){try{dispatchCapture({action:'start'})}catch(e){notice('Capture control failed',error(e))}}
+function applyGameMode(){
+  if(gameModeActive()){
+    gameModeResumeCapture=recording;
+    if(recording)requestCaptureStop();
+    if(side&&!side.isDestroyed()&&side.isVisible())slide(false);
+  }else{
+    if(gameModeResumeCapture)requestCaptureStart();
+    gameModeResumeCapture=false;
+  }
+  keys();
+}
+function toggleGameMode(){
+  settings=normalizeSettings(settings,{gameMode:!gameModeActive()});
+  write(settingsFile(),settings);
+  const on=gameModeActive();applyGameMode();
+  notice(on?'Game Mode on':'Game Mode off',on?'Replay paused, alerts silenced and global keys released. Press the Game Mode hotkey or use the tray to resume.':'Replay and global shortcuts are back.',false);
+  update();
+}
 function notice(title,body='',onScreen=true){
   // While recording, every visible surface is part of the captured desktop. Windows OS
   // toasts, our own toast window, AND the dashboard's in-app DOM toast all get baked into
   // saved clips. Keep the event flowing (so the library/clip counters still update) but
   // flag it quiet so no renderer paints it. setContentProtection() cannot help here.
-  const quiet=!!recording;
+  const quiet=!!recording||gameModeActive();
   send('notice',{title,body,quiet});
   if(quiet)return;
   if(settings.notifications&&Notification.isSupported())try{new Notification({title,body,icon:icon(),silent:false}).show()}catch{}
@@ -119,7 +148,8 @@ function openWindow(tab){if(!win||win.isDestroyed())makeWindow();win.show();win.
 function sideBounds(open){const d=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()),r=d.workArea;return {x:Math.round(r.x+r.width-(open?397:0)),y:Math.round(r.y+20),width:386,height:Math.min(812,r.height-40)}}
 function makeSide(){side=new BrowserWindow({...sideBounds(false),frame:false,transparent:true,resizable:false,show:false,alwaysOnTop:true,skipTaskbar:true,backgroundColor:'#00000000',icon:icon(),webPreferences:{preload:path.join(__dirname,'preload.js'),nodeIntegration:false,contextIsolation:true,sandbox:false,backgroundThrottling:false}});side.loadFile('overlay.html');side.setContentProtection(true);side.on('closed',()=>side=null);side.webContents.on('did-finish-load',update)}
 let sideAnimation=null;
-function slide(open){if(!side||side.isDestroyed())makeSide();if(sideAnimation){clearInterval(sideAnimation);sideAnimation=null}const from=side.getBounds().x;const to=sideBounds(open).x;const target=sideBounds(open);side.setBounds({...target,x:from});if(open){side.show();side.focus();side.setAlwaysOnTop(true,'screen-saver')}
+function slide(open){if(!side||side.isDestroyed())makeSide();if(sideAnimation){clearInterval(sideAnimation);sideAnimation=null}const from=side.getBounds().x;const to=sideBounds(open).x;const target=sideBounds(open);side.setBounds({...target,x:from});// showInactive() + normal topmost: the panel must never steal keyboard focus from a game.
+if(open){side.showInactive();side.setAlwaysOnTop(true)}
   let i=0;sideAnimation=setInterval(()=>{if(!side||side.isDestroyed()){clearInterval(sideAnimation);sideAnimation=null;return}i++;const t=Math.min(1,i/11),k=1-Math.pow(1-t,3);try{side.setPosition(Math.round(from+(to-from)*k),target.y)}catch{}if(t>=1){clearInterval(sideAnimation);sideAnimation=null;if(!open){const old=side;side=null;old.destroy()}}},15)}
 function toggleSide(){if(side&&!side.isDestroyed()&&side.isVisible())slide(false);else slide(true)}
 
@@ -127,8 +157,16 @@ function toggleSide(){if(side&&!side.isDestroyed()&&side.isVisible())slide(false
 // exists, then show a frameless window over that display with the frozen frame as a backdrop.
 // Cropping happens in main from the original nativeImage, so region coordinates stay exact.
 function closeScreenshot(){
-  const old=screenshotWin;screenshotWin=null;screenshotFrame=null;screenshotBusy=false;screenshotCommitting=false;
+  clearTimeout(screenshotReadyTimer);screenshotReadyTimer=null;
+  const old=screenshotWin;screenshotWin=null;screenshotFrame=null;screenshotBusy=false;screenshotCommitting=false;screenshotSuspended=false;
+  releaseOcrWorker().catch(()=>{});
   if(old&&!old.isDestroyed())try{old.destroy()}catch{}
+}
+// A hung capture (or a renderer that never reports ready) must never leave the app
+// believing screenshot mode is open with no visible, controllable window.
+function withTimeout(promise,ms,message){
+  let timer=null;
+  return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(message)),ms)})]).finally(()=>clearTimeout(timer));
 }
 async function captureScreenshotFrame(){
   const display=screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -146,17 +184,34 @@ async function captureScreenshotFrame(){
 }
 async function openScreenshot(){
   if(screenshotBusy)return;
-  if(screenshotWin&&!screenshotWin.isDestroyed()){screenshotWin.focus();return}
+  if(screenshotWin&&!screenshotWin.isDestroyed()){
+    // Hotkey/button is a real toggle: pressing it again is a guaranteed way out even
+    // if the renderer is wedged. A hidden window is still closed, never silently focused.
+    closeScreenshot();return;
+  }
   screenshotBusy=true;
   let current=null;
   try{
-    const frame=await captureScreenshotFrame();
+    const frame=await withTimeout(captureScreenshotFrame(),15000,'Screen capture timed out. Please try again.');
     current=new BrowserWindow({...frame.bounds,frame:false,transparent:true,resizable:false,movable:false,minimizable:false,maximizable:false,fullscreenable:false,skipTaskbar:true,show:false,alwaysOnTop:true,backgroundColor:'#00000000',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false,backgroundThrottling:false}});
     screenshotWin=current;screenshotFrame=frame;
     current.setContentProtection(true);
+    // If the selector fails to signal ready, close it so screenshot mode cannot stick.
+    clearTimeout(screenshotReadyTimer);
+    screenshotReadyTimer=setTimeout(()=>{
+      if(screenshotWin===current&&!current.isDestroyed()&&!current.isVisible()){
+        notice('Screenshot closed','The selector did not finish loading. Please try again.');
+        closeScreenshot();
+      }
+    },10000);
     current.loadFile('screenshot.html');
     current.on('closed',()=>{if(screenshotWin===current){screenshotWin=null;screenshotFrame=null;screenshotBusy=false}});
-    current.on('blur',()=>{if(screenshotWin===current&&!screenshotCommitting)closeScreenshot()});
+    current.on('blur',()=>{if(screenshotWin===current&&!screenshotCommitting&&!screenshotSuspended)closeScreenshot()});
+    // Main-process escape hatch: this runs even when selector JavaScript is hung, so
+    // Escape can never be swallowed by a stuck commit/OCR/recapture promise.
+    current.webContents.on('before-input-event',(_e,input)=>{
+      if(input.type==='keyDown'&&input.key==='Escape'&&screenshotWin===current)closeScreenshot();
+    });
     current.webContents.on('did-fail-load',(_e,code,description)=>{if(screenshotWin===current){notice('Screenshot failed',description||`Loader error ${code}`);closeScreenshot()}});
     current.webContents.on('render-process-gone',()=>{if(screenshotWin===current){notice('Screenshot failed','The selector window closed unexpectedly.');closeScreenshot()}});
   }catch(e){
@@ -173,19 +228,76 @@ function clampScreenshotRect(rect,width,height){
   return {x,y,width:right-x,height:bottom-y};
 }
 function clamp(n,min,max){return Math.max(min,Math.min(max,n))}
-async function commitScreenshot(rect){
+async function finishScreenshotPng(png,width,height,copy=true,save=true){
+  if(!png||!png.length)throw Error('The selected region produced an empty PNG.');
+  if(!copy&&!save)throw Error('Choose Copy or Save before confirming.');
+  let out=null,item=null,copied=false;
+  if(save){
+    out=unique(path.join(outputDir(),`Wicked_Shot_${new Date().toISOString().replace(/[:.]/g,'-')}_${width}x${height}.png`));
+    fs.writeFileSync(out,png);
+    item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:png.length,created:Date.now(),duration:0,kind:'still',markers:[]});
+    enforceRetention().catch(()=>{});
+  }
+  if(copy)copied=await writeClipboardPng(png);
+  notice(save?'Screenshot saved':'Screenshot copied',`${width}×${height} PNG${save?(copy?(copied?' • copied to clipboard':' • clipboard unavailable'):' • saved to library'):(copied?' • copied to clipboard':' • clipboard unavailable')}`,false);
+  return {ok:true,copied,path:out,width,height,clip:item,saved:save};
+}
+async function commitScreenshot(rect,renderedPng,copy=true,save=true){
   const shot=screenshotFrame;
   if(!shot)throw Error('The frozen screenshot frame is no longer available.');
   const crop=clampScreenshotRect(rect,shot.width,shot.height);
-  const png=shot.image.crop(crop).toPNG();
-  if(!png.length)throw Error('The selected region produced an empty PNG.');
-  const out=unique(path.join(outputDir(),`Wicked_Shot_${new Date().toISOString().replace(/[:.]/g,'-')}_${crop.width}x${crop.height}.png`));
-  fs.writeFileSync(out,png);
-  const copied=await writeClipboardPng(png);
-  const item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:png.length,created:Date.now(),duration:0,kind:'still',markers:[]});
-  enforceRetention().catch(()=>{});
-  notice('Screenshot saved',`${crop.width}×${crop.height} PNG${copied?' • copied to clipboard':' • clipboard unavailable'}`,false);
-  return {ok:true,copied,path:out,width:crop.width,height:crop.height,clip:item};
+  const prefix='data:image/png;base64,';
+  // An annotated crop arrives pre-composited from the selector canvas; without
+  // annotations the untouched nativeImage crop stays pixel-exact.
+  const png=typeof renderedPng==='string'&&renderedPng.startsWith(prefix)?Buffer.from(renderedPng.slice(prefix.length),'base64'):shot.image.crop(crop).toPNG();
+  return finishScreenshotPng(png,crop.width,crop.height,copy,save);
+}
+async function screenshotWindowSources(){
+  const sources=await desktopCapturer.getSources({types:['window'],thumbnailSize:{width:360,height:220}});
+  return sources.filter(s=>!/Screenshot/i.test(s.name)&&s.thumbnail&&!s.thumbnail.isEmpty()).map(s=>{
+    const size=s.thumbnail.getSize();
+    return {id:s.id,name:s.name,width:size.width,height:size.height,dataUrl:'data:image/png;base64,'+s.thumbnail.toPNG().toString('base64')};
+  });
+}
+async function commitWindowShot(id,copy=true,save=true){
+  const sources=await desktopCapturer.getSources({types:['window'],thumbnailSize:{width:1920,height:1080}});
+  const source=sources.find(s=>s.id===id);
+  if(!source||!source.thumbnail||source.thumbnail.isEmpty())throw Error('That window is no longer available.');
+  const png=source.thumbnail.toPNG(),size=source.thumbnail.getSize();
+  return finishScreenshotPng(png,size.width,size.height,copy,save);
+}
+let ocrWorkerPromise=null;
+// OCR is session-scoped: the WASM worker can hold tens of MB, so tear it down as soon
+// as the selector closes instead of leaving an idle thread in the main process.
+async function releaseOcrWorker(){
+  const pending=ocrWorkerPromise;ocrWorkerPromise=null;
+  if(!pending)return;
+  try{const worker=await pending;await worker.terminate()}catch{}
+}
+// tesseract.js spawns a worker thread and loads WASM + traineddata from real files.
+// In a packaged build those assets live beside app.asar, so resolve the unpacked
+// paths explicitly. Nothing is loaded until the user asks for OCR.
+function ocrPaths(){
+  const unpacked=__dirname.replace(/app\.asar([\\/]|$)/i,'app.asar.unpacked$1');
+  return {
+    workerPath:path.join(unpacked,'node_modules','tesseract.js','src','worker-script','node','index.js'),
+    corePath:path.join(unpacked,'node_modules','tesseract.js-core'),
+    langPath:path.join(unpacked,'tessdata')
+  };
+}
+async function ocrImage(dataUrl){
+  try{
+    const prefix='data:image/png;base64,';
+    const image=typeof dataUrl==='string'&&dataUrl.startsWith(prefix)?Buffer.from(dataUrl.slice(prefix.length),'base64'):dataUrl;
+    if(!image||!image.length)throw Error('No image was available to read.');
+    if(!ocrWorkerPromise){
+      const {createWorker}=require('tesseract.js');
+      ocrWorkerPromise=createWorker('eng',1,{...ocrPaths(),gzip:true}).catch(e=>{ocrWorkerPromise=null;throw e});
+    }
+    const worker=await ocrWorkerPromise;
+    const {data}=await worker.recognize(image);
+    return String(data?.text||'').trim();
+  }catch(e){throw Error('Text recognition is unavailable: '+error(e))}
 }
 let toastTimer=null;
 function showToast(title,body){const r=screen.getPrimaryDisplay().workArea;const bounds={x:r.x+r.width-385,y:r.y+23,width:365,height:108};
@@ -196,8 +308,17 @@ function showToast(title,body){const r=screen.getPrimaryDisplay().workArea;const
   const html=`<html><body style="margin:0;background:transparent;font:14px Segoe UI,Arial;color:#fff"><div style="border:1px solid #9a3445;border-radius:17px;background:#171318ee;padding:15px 19px;box-shadow:0 10px 28px #0008"><b style="color:#ff536a;font-size:11px;letter-spacing:1.4px">● WICKED CLIPS</b><div style="font-weight:700;margin-top:6px">${esc(title)}</div><div style="color:#b9aeb4;font-size:11px;margin-top:6px">${esc(body)}</div></div></body></html>`;
   toast.loadURL('data:text/html;charset=utf-8,'+encodeURIComponent(html));toast.showInactive();
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>{if(toast&&!toast.isDestroyed())toast.hide()},3400)}
-function keys(){globalShortcut.unregisterAll();const targets=[['clipHotkey','Save clip',()=>saveReplay().catch(e=>notice('Clip failed',error(e)))],['durationHotkey','Change duration',cycleDuration],['bufferHotkey','Start/stop',()=>requestCaptureToggle()],['overlayHotkey','Side panel',toggleSide],['bookmarkHotkey','Bookmark moment',addBookmark]],seen=new Set(),statuses={};
-  for(const [prop,name,handler] of targets){const key=settings[prop];if(!validateHotkey(key)){statuses[name]='Invalid accelerator';continue}if(seen.has(key.toLowerCase())){statuses[name]='Already assigned';continue}seen.add(key.toLowerCase());try{statuses[name]=globalShortcut.register(key,handler)?'Active':'Reserved by Windows or another app'}catch(e){statuses[name]=error(e)}}hotkeyStatuses=statuses;update()}
+function keys(){globalShortcut.unregisterAll();const paused=gameModeActive();
+  const targets=[['clipHotkey','Save clip',()=>saveReplay().catch(e=>notice('Clip failed',error(e)))],['durationHotkey','Change duration',cycleDuration],['bufferHotkey','Start/stop',()=>requestCaptureToggle()],['overlayHotkey','Side panel',toggleSide],['bookmarkHotkey','Bookmark moment',addBookmark],['screenshotHotkey','Screenshot',()=>openScreenshot().catch(e=>notice('Screenshot failed',error(e)))],['screenshotFallbackHotkey','Screenshot (Alt)',()=>openScreenshot().catch(e=>notice('Screenshot failed',error(e)))],['gameModeHotkey',paused?'Resume from Game Mode':'Game Mode',toggleGameMode]],seen=new Set(),statuses={};
+  for(const [prop,name,handler] of targets){
+    // Game Mode keeps exactly one global key: the one that gets us back out.
+    if(paused&&prop!=='gameModeHotkey'){statuses[name]='Paused in Game Mode';continue}
+    const key=settings[prop];if(!validateHotkey(key)){statuses[name]='Invalid accelerator';continue}
+    if(seen.has(key.toLowerCase())){statuses[name]='Already assigned';continue}
+    seen.add(key.toLowerCase());
+    try{statuses[name]=globalShortcut.register(key,handler)?'Active':'Reserved by Windows or another app'}catch(e){statuses[name]=error(e)}
+  }
+  hotkeyStatuses=statuses;update()}
 function requestCaptureToggle(){try{dispatchCapture({action:'toggle'})}catch(e){notice('Capture control failed',error(e))}}
 function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settings.duration=DURATIONS[(index+1)%DURATIONS.length];write(settingsFile(),settings);update();notice('Replay length changed',fmt(settings.duration),false)}
 // Bookmarks are stored as absolute timestamps while the rolling buffer runs. When a clip is
@@ -205,7 +326,7 @@ function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settin
 // it was pressed regardless of which replay window is active.
 function addBookmark(){
   if(!recording){notice('Replay is not running','Start the replay buffer before dropping a bookmark.');return}
-  const now=Date.now();bookmarks.push(now);bookmarks=bookmarks.filter(t=>now-t<6*60000);
+  const now=Date.now();bookmarks.push(now);bookmarks=bookmarks.filter(t=>now-t<6*60000).slice(-120);
   notice('Bookmark added','It will be marked on the next saved clip.',false);update();
 }
 function addClipMarker(id,seconds){
@@ -215,7 +336,7 @@ function addClipMarker(id,seconds){
 }
 let rebuildTray=()=>{};
 function makeTray(){tray=new Tray(icon());tray.setToolTip('Wicked Clips — Standalone instant replays');rebuildTray=()=>tray.setContextMenu(Menu.buildFromTemplate([
-  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Take Screenshot',click:()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)))}},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
+  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:gameModeActive()?'🎮 Game Mode ON — click to resume':'🎮 Game Mode — pause for gaming',click:toggleGameMode},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Take Screenshot',click:()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)))}},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
   {type:'separator'},{label:'Open Clip Folder',click:()=>shell.openPath(outputDir())},{label:'Quit',click:()=>{shouldQuit=true;app.quit()}}
   ]));rebuildTray();tray.on('click',toggleSide);tray.on('double-click',()=>openWindow())}
 async function sources(){const raw=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});return raw.filter(s=>s.id.startsWith('screen:')||!(/wicked clips/i.test(s.name))).map(s=>({id:s.id,name:s.name,kind:s.id.startsWith('screen:')?'desktop':'game'}))}
@@ -482,7 +603,7 @@ async function saveReplay(){
       // Convert bookmarks from the requested replay window, not from job execution time.
       const clipStart=requestedAt-seconds*1000,now=Date.now();
       const markers=bookmarks.filter(t=>t>=clipStart&&t<=requestedAt+2000).map(t=>({seconds:+Math.max(0,Math.min(seconds,(t-clipStart)/1000)).toFixed(1),label:'Bookmark'}));
-      bookmarks=bookmarks.filter(t=>now-t<6*60000);
+      bookmarks=bookmarks.filter(t=>now-t<6*60000).slice(-120);
       const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:requestedAt,duration:seconds,kind:'original',markers});
       notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);
       if(settings.soundAlerts)captureCommand({action:'chime'});return item;
@@ -666,7 +787,7 @@ app.whenReady().then(()=>{
     const trusted=!!captureWin&&!captureWin.isDestroyed()&&contents.id===captureWin.webContents.id;
     callback(trusted&&['display-capture','media'].includes(permission));
   });
-  makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>{enforceRetention().catch(()=>{})},5*60*1000).unref();setImmediate(()=>{enforceRetention().catch(()=>{})});setInterval(()=>send('health',captureHealth),1000).unref();app.on('activate',()=>openWindow());startUpdates();
+  makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>{enforceRetention().catch(()=>{})},5*60*1000).unref();setImmediate(()=>{enforceRetention().catch(()=>{})});setInterval(()=>send('health',captureHealth),2000).unref();app.on('activate',()=>openWindow());startUpdates();
 }).catch(e=>{dialog.showErrorBox('Wicked Clips',error(e));app.quit()});
 app.on('before-quit',()=>{shouldQuit=true;if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{}}});app.on('will-quit',()=>globalShortcut.unregisterAll());
 // Hiding to tray closes the last window but must not quit the app. Tray Quit sets
@@ -721,7 +842,7 @@ ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mod
 ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Wicked Clips capture',String(details).slice(0,280))});
 
 ipcMain.handle('capture-reconfigure',(_ev,patch)=>captureRequest('reconfigure',{patch:patch||{}}));
-ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(rebind)keys();else update();return state()});
+ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);const gameChanged='gameMode'in changes&&!!changes.gameMode!==gameModeActive();settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(gameChanged)applyGameMode();else if(rebind)keys();else update();return state()});
 ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
 ipcMain.handle('clips',()=>listClips());
 // Preview URLs are requested speculatively as the library re-renders. A clip can be
@@ -783,15 +904,45 @@ ipcMain.handle('screenshot-frame',ev=>{
 });
 ipcMain.on('screenshot-ready',ev=>{
   if(!screenshotSource(ev)||!screenshotWin)return;
+  clearTimeout(screenshotReadyTimer);screenshotReadyTimer=null;
   screenshotWin.show();screenshotWin.focus();screenshotWin.setAlwaysOnTop(true,'screen-saver');
 });
-ipcMain.on('screenshot-cancel',ev=>{if(screenshotSource(ev)){screenshotCommitting=false;closeScreenshot()}});
-ipcMain.handle('screenshot-commit',async(ev,rect)=>{
-  if(!screenshotSource(ev))throw Error('Screenshot selector is no longer active.');
-  // A focus loss during the await must not destroy the selector before the reply.
-  screenshotCommitting=true;
-  try{return await commitScreenshot(rect)}finally{screenshotCommitting=false}
+// Always honour a cancel from the selector, even mid-commit or after an IPC identity
+// race — closing an already-closed selector is harmless, a refused one is not.
+ipcMain.on('screenshot-cancel',()=>{screenshotCommitting=false;closeScreenshot()});
+// A delayed screenshot freezes the frame later. Hide the selector first so it cannot
+// appear in its own capture, and suspend the blur-close guard while it is hidden.
+ipcMain.handle('screenshot-recapture',async ev=>{
+  const current=screenshotWin;
+  if(!screenshotSource(ev)||!current)throw Error('Screenshot selector is no longer active.');
+  screenshotSuspended=true;
+  try{
+    current.hide();
+    await new Promise(r=>setTimeout(r,250));
+    const frame=await withTimeout(captureScreenshotFrame(),15000,'Screen capture timed out. The selector was closed.');
+    if(screenshotWin!==current)throw Error('Screenshot selector was closed.');
+    screenshotFrame=frame;
+    return {dataUrl:frame.dataUrl,width:frame.width,height:frame.height};
+  }finally{
+    screenshotSuspended=false;
+    if(screenshotWin===current&&!current.isDestroyed()){current.show();current.focus();current.setAlwaysOnTop(true,'screen-saver')}
+  }
 });
+ipcMain.handle('screenshot-windows',ev=>{if(!screenshotSource(ev))throw Error('Screenshot selector is no longer active.');return withTimeout(screenshotWindowSources(),15000,'Window list timed out.')});
+async function guardedShot(ev,fn,ms=30000){
+  if(!screenshotSource(ev))throw Error('Screenshot selector is no longer active.');
+  screenshotCommitting=true;
+  let timer=null;
+  try{
+    return await Promise.race([fn(),new Promise((_,reject)=>{timer=setTimeout(()=>{
+      notice('Screenshot timed out','The operation took too long, so the selector was closed.');
+      closeScreenshot();reject(Error('Screenshot operation timed out.'));
+    },ms)})]);
+  }finally{clearTimeout(timer);screenshotCommitting=false}
+}
+ipcMain.handle('screenshot-commit',async(ev,rect,renderedPng,copy,save)=>guardedShot(ev,()=>commitScreenshot(rect,renderedPng,copy!==false,save!==false),20000));
+ipcMain.handle('screenshot-commit-window',async(ev,id,copy,save)=>guardedShot(ev,()=>commitWindowShot(id,copy!==false,save!==false),20000));
+ipcMain.handle('screenshot-ocr',async(ev,file)=>guardedShot(ev,()=>ocrImage(file),30000));
 ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev'});
 ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev'});
 ipcMain.handle('update-install',()=>updater?updater.install():false);

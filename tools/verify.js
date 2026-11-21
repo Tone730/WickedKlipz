@@ -79,7 +79,7 @@ const clipBookmark = /ipcMain.handle\('bookmark-clip'/.test(mainSrc) && /bookmar
 // Every visible surface is captured during desktop recording: shell toasts, our toast window,
 // and the dashboard's DOM toast. Notice events marked quiet must still flow to the library, but
 // no renderer may paint them, otherwise they get baked into saved clips as random overlays.
-const cleanCapture = /function notice\(/.test(mainSrc) && /quiet=!!recording/.test(mainSrc) && /send\('notice',\{title,body,quiet\}\)/.test(mainSrc) && /if\(quiet\)return;/.test(mainSrc) && /if\(!x\.quiet\)showToast/.test(rendererSrc) && /if\(!x\.quiet\)inform/.test(overlaySrc);
+const cleanCapture = /function notice\(/.test(mainSrc) && /quiet=!!recording\|\|gameModeActive\(\)/.test(mainSrc) && /send\('notice',\{title,body,quiet\}\)/.test(mainSrc) && /if\(quiet\)return;/.test(mainSrc) && /if\(!x\.quiet\)showToast/.test(rendererSrc) && /if\(!x\.quiet\)inform/.test(overlaySrc);
 for (const [label, ok] of [['Capture watchdog', reliability], ['Health telemetry', health], ['Quality presets', presets], ['Diagnostics panel', diagnostics], ['Bookmarks', bookmarks], ['GIF / vertical export', social], ['Batch export', batchExport], ['Frame-accurate trim', accurate], ['Clip bookmarks', clipBookmark], ['Clean capture UI', cleanCapture]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
@@ -156,19 +156,71 @@ for (const [label, ok] of [['Buffer session cleanup', bufferCleanup], ['Trash ke
   if (!ok) process.exitCode = 1;
 }
 
-// Screenshot v1: one frozen desktop frame, a frameless selector, PNG save + clipboard,
-// and a 'still' library entry. No global hotkey or raw input hook may be introduced.
+// Screenshot v2: one frozen desktop frame + frameless selector, now with region/full/window
+// modes, a countdown timer, a review-first copy/save bar, annotation, OCR and the approved
+// global Win+Shift+S hotkey. The selector still never opens a live stream or raw input hook.
 const shotHtml = fs.readFileSync(path.join(working, 'screenshot.html'), 'utf8');
 const shotJs = fs.readFileSync(path.join(working, 'screenshot.js'), 'utf8');
 const shotCss = fs.readFileSync(path.join(working, 'screenshot.css'), 'utf8');
 const frozenFrame = /async function captureScreenshotFrame/.test(mainSrc) && /desktopCapturer\.getSources\(\{types:\['screen'\],thumbnailSize:size\}\)/.test(mainSrc) && /function openScreenshot/.test(mainSrc);
-const selectorSafety = /setContentProtection\(true\)/.test(mainSrc) && /setAlwaysOnTop\(true,'screen-saver'\)/.test(mainSrc) && /function closeScreenshot/.test(mainSrc) && /current\.on\('blur'/.test(mainSrc);
-const shotCommit = /async function commitScreenshot/.test(mainSrc) && /kind:'still'/.test(mainSrc) && /writeClipboardPng\(png\)/.test(mainSrc) && /ipcMain\.handle\('screenshot-commit'/.test(mainSrc) && /ipcMain\.handle\('screenshot-frame'/.test(mainSrc);
-const shotBridge = /screenshot:\(\)=>call\('screenshot'\)/.test(preloadSrc) && /screenshotFrame:\(\)=>call\('screenshot-frame'\)/.test(preloadSrc) && /screenshotReady:/.test(preloadSrc) && /cancelScreenshot:/.test(preloadSrc) && /commitScreenshot:/.test(preloadSrc);
+const selectorSafety = /setContentProtection\(true\)/.test(mainSrc) && /setAlwaysOnTop\(true,'screen-saver'\)/.test(mainSrc) && /function closeScreenshot/.test(mainSrc) && /current\.on\('blur'/.test(mainSrc) && /screenshotSuspended/.test(mainSrc);
+const shotCommit = /async function finishScreenshotPng/.test(mainSrc) && /async function commitScreenshot/.test(mainSrc) && /kind:'still'/.test(mainSrc) && /writeClipboardPng\(png\)/.test(mainSrc) && /ipcMain\.handle\('screenshot-commit'/.test(mainSrc) && /ipcMain\.handle\('screenshot-frame'/.test(mainSrc);
+const shotBridge = /screenshot:\(\)=>call\('screenshot'\)/.test(preloadSrc) && /screenshotFrame:\(\)=>call\('screenshot-frame'\)/.test(preloadSrc) && /screenshotReady:/.test(preloadSrc) && /cancelScreenshot:/.test(preloadSrc) && /commitScreenshot:/.test(preloadSrc) && /screenshotRecapture:/.test(preloadSrc) && /screenshotWindows:/.test(preloadSrc) && /commitScreenshotWindow:/.test(preloadSrc) && /screenshotOcr:/.test(preloadSrc);
 const shotUi = /id="screenshotBtn"/.test(indexSrc) && /\$\('screenshotBtn'\)\.onclick/.test(rendererSrc) && /label:'Take Screenshot'/.test(mainSrc) && /id="homeStill"/.test(indexSrc) && /isStill\(c\)/.test(overlaySrc);
 const shotWindow = /default-src 'self'; img-src 'self' data:/.test(shotHtml) && /script src="screenshot\.js"/.test(shotHtml) && /window\.wicked\.screenshotReady\(\)/.test(shotJs) && /pointerdown/.test(shotJs) && /commitScreenshot/.test(shotJs) && /\.selection\{/.test(shotCss);
-const shotNoHotkey = !/screenshotHotkey/.test(mainSrc + utilsSrc + rendererSrc + overlaySrc) && !/globalShortcut\.register\([^)]*[Ss]creenshot/.test(mainSrc);
-for (const [label, ok] of [['Screenshot frozen frame', frozenFrame], ['Screenshot selector safety', selectorSafety], ['Screenshot PNG commit', shotCommit], ['Screenshot IPC bridge', shotBridge], ['Screenshot UI + tray', shotUi], ['Screenshot selector window', shotWindow], ['Screenshot no hotkey', shotNoHotkey]]) {
+const shotControls = /id="modeRegion"/.test(shotHtml) && /id="fullBtn"/.test(shotHtml) && /id="modeWindow"/.test(shotHtml) && /id="delaySel"/.test(shotHtml) && /id="timerBtn"/.test(shotHtml) && /id="reviewDone"/.test(shotHtml) && /id="reviewCopy"/.test(shotHtml) && /id="reviewSave"/.test(shotHtml) && /id="reviewText"/.test(shotHtml) && /id="annotCanvas"/.test(shotHtml) && /function buildPngDataUrl/.test(shotJs) && /function snapTimer/.test(shotJs) && /function openWindowPicker/.test(shotJs);
+const shotHotkey = /screenshotHotkey:'Super\+Shift\+S'/.test(utilsSrc) && /screenshotFallbackHotkey:'Control\+Shift\+Alt\+S'/.test(utilsSrc) && /\['screenshotHotkey','Screenshot'/.test(mainSrc) && /\['screenshotFallbackHotkey','Screenshot \(Alt\)'/.test(mainSrc) && /'bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'\]\.some/.test(mainSrc) && /id="screenshotHotkey"/.test(indexSrc) && /id="screenshotFallbackHotkey"/.test(indexSrc) && /'bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'\]/.test(rendererSrc);
+const shotOcr = /async function ocrImage/.test(mainSrc) && /createWorker\('eng'/.test(mainSrc) && /ipcMain\.handle\('screenshot-ocr'/.test(mainSrc) && /id="reviewText"/.test(shotHtml) && /function runOcr/.test(shotJs) && /tesseract\.js/.test(fs.readFileSync(path.join(working, 'package.json'), 'utf8'));
+const shotExit = /id="exitBtn"/.test(shotHtml) && /\$\('exitBtn'\)\.onclick=\(\)=>window\.wicked\.cancelScreenshot\(\)/.test(shotJs) && /id="reviewCancel"/.test(shotHtml) && /key==='Escape'/.test(shotJs) && /function cancel\(\)\{window\.wicked\.cancelScreenshot\(\)\}/.test(shotJs);
+const appFavicon = /rel="icon"[^>]*assets\/icon\.ico/.test(indexSrc) && /rel="icon"[^>]*assets\/icon\.ico/.test(shotHtml) && fs.existsSync(path.join(working, 'assets', 'icon.ico'));
+for (const [label, ok] of [['Screenshot frozen frame', frozenFrame], ['Screenshot selector safety', selectorSafety], ['Screenshot PNG commit', shotCommit], ['Screenshot IPC bridge', shotBridge], ['Screenshot UI + tray', shotUi], ['Screenshot selector window', shotWindow], ['Screenshot v2 controls', shotControls], ['Screenshot hotkey', shotHotkey], ['Screenshot OCR', shotOcr], ['Screenshot exit controls', shotExit], ['App favicon', appFavicon]]) {
+  console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
+
+// A stuck selector must be impossible: a ready watchdog, bounded native/IPC work, an
+// Escape backstop in main and a hotkey/button/keyboard exit in every state.
+const shotWatchdog = /function withTimeout\(promise,ms,message\)/.test(mainSrc)
+  && /screenshotReadyTimer/.test(mainSrc)
+  && /withTimeout\(captureScreenshotFrame\(\),15000/.test(mainSrc)
+  && /before-input-event/.test(mainSrc)
+  && /input\.key==='Escape'/.test(mainSrc)
+  && /guardedShot\(ev,fn,ms=30000\)/.test(mainSrc)
+  && /closeScreenshot\(\);reject/.test(mainSrc)
+  && /withTimeout\(screenshotWindowSources\(\),15000/.test(mainSrc)
+  && /ipcMain\.on\('screenshot-cancel',\(\)=>/.test(mainSrc);
+
+// Game Mode is the "don't interrupt my game" contract: pause capture, silence every
+// surface, release global keys except the resume key, and add an explicit stop command.
+const gameMode = /gameMode:false/.test(utilsSrc)
+  && /gameModeHotkey:'Control\+Shift\+Alt\+G'/.test(utilsSrc)
+  && /'gameMode','shotCopy'/.test(utilsSrc)
+  && /gameModeActive=\(\)=>!!settings\.gameMode/.test(mainSrc)
+  && /function toggleGameMode\(\)/.test(mainSrc)
+  && /function applyGameMode\(\)/.test(mainSrc)
+  && /gameModeResumeCapture=recording/.test(mainSrc)
+  && /if\(gameModeResumeCapture\)requestCaptureStart\(\)/.test(mainSrc)
+  && /quiet=!!recording\|\|gameModeActive\(\)/.test(mainSrc)
+  && /Paused in Game Mode/.test(mainSrc)
+  && /action==='stop'/.test(captureSrc)
+  && /!state\.settings\.gameMode/.test(captureSrc)
+  && /id="gameMode"/.test(indexSrc)
+  && /id="gameModeHotkey"/.test(indexSrc)
+  && /gameMode:\$\('gameMode'\)\.checked/.test(rendererSrc);
+
+// Idle/performance contract: the hidden capture worker must stay punctual, but everything
+// else is lighter — 1s chunks, 2s health, no focus-stealing panel, slower panel poll,
+// cheaper defaults, and Game Mode as the one switch that actually stops the work.
+const perfIdle = /disable-backgrounding-occluded-windows/.test(mainSrc)
+  && /disable-renderer-backgrounding/.test(mainSrc)
+  && /CalculateNativeWinOcclusion/.test(mainSrc)
+  && /r\.start\(1000\)/.test(captureSrc)
+  && /setInterval\(collectHealth,2000\)/.test(captureSrc)
+  && /setInterval\(\(\)=>send\('health',captureHealth\),2000\)/.test(mainSrc)
+  && /side\.showInactive\(\);side\.setAlwaysOnTop\(true\)/.test(mainSrc)
+  && /,15000\);/.test(overlaySrc)
+  && /fps:30,quality:'efficient',resolution:'720p'/.test(utilsSrc);
+for (const [label, ok] of [['Screenshot watchdog', shotWatchdog], ['Game Mode pause/resume', gameMode], ['Idle performance', perfIdle]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
 }
@@ -197,15 +249,28 @@ const overloadConverges = /ctx\.stopping=true;[\s\S]{0,240}dispatchCapture\(\{ac
 const noSessionOnBadAudio = /const useNative=[\s\S]{0,400}Selected output needs WickedAudio[\s\S]{0,180}const dir=path\.join\(recordDir\(\)/.test(mainSrc);
 const sideFpsFixed = /for="sideFpsSelect"/.test(overlayHtml) && /id="sideFpsSelect"/.test(overlayHtml) && /sideFpsSelect/.test(overlaySrc) && !/\['sideFps',/.test(overlaySrc);
 const exportRecentFixed = /latestExportClip=latest\|\|null/.test(overlaySrc) && /\$\('exportRecent'\)\.onclick=\(\)=>\{const c=latestExportClip/.test(overlaySrc) && /if\(id===clipId\)\{try\{trim=readTrim\(\)\}/.test(overlaySrc);
-const shotCancelFixed = /if\(committing\)return;\s*window\.wicked\.cancelScreenshot\(\)/.test(shotJs) && /pointercancel/.test(shotJs);
-const shotDragCleanup = /async function finishDrag/.test(shotJs) && /document\.removeEventListener\('pointerup',finishDrag\)/.test(shotJs) && /if\(!drag\)return;/.test(shotJs);
+const shotCancelFixed = /function cancel\(\)\{window\.wicked\.cancelScreenshot\(\)\}/.test(shotJs) && /pointercancel/.test(shotJs);
+const shotDragCleanup = /document\.addEventListener\('pointercancel'/.test(shotJs) && /drag=null;resizing=null;moving=null;drawPointer=null/.test(shotJs) && /if\(box\.width<8\|\|box\.height<8\)/.test(shotJs);
 const saveWindowFrozen = /const requestedAt=Date\.now\(\);\s*const segments=selectSegments\(listSegments\(ctx\.dir\),settings\.duration,requestedAt,true\)/.test(mainSrc) && /clipStart=requestedAt-seconds\*1000/.test(mainSrc) && /created:requestedAt/.test(mainSrc);
-const screenshotBlurGuard = /current\.on\('blur',\(\)=>\{if\(screenshotWin===current&&!screenshotCommitting\)closeScreenshot\(\)\}\)/.test(mainSrc) && /screenshotCommitting=true;\s*try\{return await commitScreenshot\(rect\)\}finally\{screenshotCommitting=false\}/.test(mainSrc);
+const screenshotBlurGuard = /current\.on\('blur',\(\)=>\{if\(screenshotWin===current&&!screenshotCommitting&&!screenshotSuspended\)closeScreenshot\(\)\}\)/.test(mainSrc) && /async function guardedShot/.test(mainSrc) && /screenshotCommitting=true;[\s\S]{0,500}screenshotCommitting=false/.test(mainSrc);
 const rendererIpcCatch = /window\.wicked\.side\(\)\.catch/.test(rendererSrc) && /window\.wicked\.openFolder\(\)\.catch/.test(rendererSrc);
 const smokeSrc = fs.readFileSync(path.join(root, 'tools', 'smoke.js'), 'utf8');
 const smokeRuntimeGuards = /async function waitForNoChildren/.test(smokeSrc) && /const liveChildren = await waitForNoChildren\(app\.pid\)/.test(smokeSrc) && /1920 \/ sourceW, 1080 \/ sourceH/.test(smokeSrc) && /const call = \(method, params = \{\}, timeoutMs = 60000\)/.test(smokeSrc);
 const deadCodeGone = !/\bqualityBitrate\b/.test(rendererSrc) && !/\bcaptureConstraints\b/.test(rendererSrc) && !/ui-suspended/.test(preloadSrc + rendererSrc) && !/mediaBitrate/.test(utilsSrc) && !/\.clip-glyph\.still\.off/.test(fs.readFileSync(path.join(working, 'styles.css'), 'utf8'));
-const ffmpegStaticExcluded = (() => { const yml = fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8'); return !/asarUnpack:/.test(yml) && /!\*\*\/node_modules\/ffmpeg-static\/\*\*\/\*/.test(yml); })();
+const ffmpegStaticExcluded = (() => {
+  const yml = fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8');
+  return /!\*\*\/node_modules\/ffmpeg-static\/\*\*\/\*/.test(yml)
+    && !/asarUnpack:[\s\S]*ffmpeg-static/.test(yml)
+    && /asarUnpack:/.test(yml)
+    && /tesseract\.js/.test(yml)
+    && /tessdata/.test(yml);
+})();
+const ocrUnpackComplete = (() => {
+  const yml = fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8');
+  const pack = fs.readFileSync(path.join(root, 'tools', 'pack-asar.js'), 'utf8');
+  const deps = ['tesseract.js', 'tesseract.js-core', 'bmp-js', 'idb-keyval', 'is-url', 'node-fetch', 'opencollective-postinstall', 'regenerator-runtime', 'tr46', 'wasm-feature-detect', 'webidl-conversions', 'whatwg-url', 'zlibjs'];
+  return deps.every(d => yml.includes(d) && pack.includes(d)) && /tessdata/.test(yml) && /tessdata/.test(pack);
+})();
 for (const [label, ok] of [
   ['Old engine isolation', currentEngineOnly], ['Queued save hold', queuedSaveHeld],
   ['Serialized capture commands', serializedCommands], ['Timeout queue cleanup', timeoutRemovesQueued],
@@ -216,7 +281,7 @@ for (const [label, ok] of [
   ['Queued save time frozen', saveWindowFrozen], ['Screenshot blur guard', screenshotBlurGuard],
   ['Renderer IPC catches', rendererIpcCatch], ['Smoke runtime guards', smokeRuntimeGuards],
   ['Dead code removed', deadCodeGone],
-  ['Dev FFmpeg excluded', ffmpegStaticExcluded]
+  ['Dev FFmpeg excluded', ffmpegStaticExcluded], ['OCR unpack tree', ocrUnpackComplete]
 ]) {
   console.log(label.padEnd(26) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;

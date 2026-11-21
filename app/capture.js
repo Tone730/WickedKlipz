@@ -73,9 +73,12 @@ async function start(){if(recorder||stream||stopping||starting)return;starting=t
       chunkQueue=chunkQueue.then(async()=>{try{await window.wicked.chunk(await blob.arrayBuffer())}finally{pendingBytes=Math.max(0,pendingBytes-blob.size)}}).catch(e=>console.warn('Capture chunk error:',e))});
     r.addEventListener('error',ev=>{window.wicked.captureWarning('Recording error: '+error(ev.error||'Unknown video recording failure'));stop().catch(()=>{})});
     input.getVideoTracks().forEach(t=>t.addEventListener('ended',()=>stop().catch(()=>{}),{once:true}));
-    await window.wicked.start(container);created=true;r.start(500);
+    await window.wicked.start(container);created=true;
+    // 1s chunks halve IPC traffic versus 500ms; the 2s FFmpeg segments and 6-minute
+    // rolling window keep exactly the same recovery granularity.
+    r.start(1000);
     recorderStarted=Date.now();totalBytes=0;lastBytes=0;lastBytesAt=Date.now();
-    clearInterval(healthTimer);healthTimer=setInterval(collectHealth,1000);collectHealth();
+    clearInterval(healthTimer);healthTimer=setInterval(collectHealth,2000);collectHealth();
     await window.wicked.ready({audioActive:activeAudio});
   }catch(e){window.wicked.captureWarning('Could not start instant replay: '+error(e));if(created)await window.wicked.stop().catch(()=>{});if(input)input.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});stream=null;recorder=null;micStream=null;streamAudioContext=null;activeAudio=false;
     // start() installs the health interval before calling ready(); if ready() throws,
@@ -119,6 +122,7 @@ async function micTest({id}={}){let input=null,ctx=null;
   finally{if(input)input.getTracks().forEach(t=>t.stop());if(ctx)try{await ctx.close()}catch{}}}
 async function runCommand(msg){
   if(msg?.action==='start')await start();
+  else if(msg?.action==='stop')await stop();
   else if(msg?.action==='toggle')await toggle();
   else if(msg?.action==='reconfigure')await reconfigure(msg);
   else if(msg?.action==='chime')await chime();
@@ -135,4 +139,4 @@ window.wicked.on('capture-command',msg=>{
 // Announce readiness only now that the command listener exists; main replays anything
 // that was queued while capture.html was still loading.
 try{window.wicked.captureReady()}catch{}
-commandQueue=commandQueue.then(async()=>{state=await window.wicked.state();if(state.settings.autoStart)await start()}).catch(e=>window.wicked.captureWarning(error(e)));
+commandQueue=commandQueue.then(async()=>{state=await window.wicked.state();if(state.settings.autoStart&&!state.settings.gameMode)await start()}).catch(e=>window.wicked.captureWarning(error(e)));

@@ -1,13 +1,79 @@
-<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; media-src 'self' file: blob:; style-src 'self'; script-src 'self'; connect-src 'self';"><title>Wicked Clips — Screenshot</title><link rel="stylesheet" href="screenshot.css"></head>
-<body><div class="shot-layer">
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' file: blob:; style-src 'self'; script-src 'self'; connect-src 'self';">
+  <title>Wicked Clips — Screenshot</title>
+  <link rel="icon" type="image/x-icon" href="assets/icon.ico">
+  <link rel="stylesheet" href="screenshot.css">
+</head>
+<body>
+<div class="shot-layer" id="layer">
   <img id="frame" alt="Frozen desktop frame">
-  <div id="selection" class="selection hidden"></div>
-  <div class="guide" id="guide">Preparing a frozen frame…</div>
-  <div class="toolbar">
-    <span class="brand">WICKED <b>CLIPS</b> <i>//</i> SCREENSHOT</span>
-    <span class="dims" id="dims"></span>
-    <button id="fullBtn" class="shot-btn primary" type="button">Full Screen</button>
-    <button id="cancelBtn" class="shot-btn" type="button">Cancel</button>
+  <canvas id="annotCanvas" class="annot-canvas hidden"></canvas>
+  <div id="selection" class="selection hidden">
+    <i class="handle nw" data-h="nw"></i><i class="handle n" data-h="n"></i><i class="handle ne" data-h="ne"></i>
+    <i class="handle e" data-h="e"></i><i class="handle se" data-h="se"></i><i class="handle s" data-h="s"></i>
+    <i class="handle sw" data-h="sw"></i><i class="handle w" data-h="w"></i>
   </div>
-  <div class="busy hidden" id="busy">Saving PNG…</div>
-</div><script src="screenshot.js"></script></body></html>
+  <div class="guide" id="guide">Preparing a frozen frame…</div>
+  <div class="size-tag hidden" id="sizeTag">0 × 0</div>
+  <div class="magnifier hidden" id="magnifier"><canvas id="magCanvas" width="132" height="132"></canvas><span id="magCoord">0, 0</span></div>
+  <div class="countdown hidden" id="countdown"><b id="countNum">3</b><span>Get ready…</span></div>
+
+  <div class="toolbar" id="topBar">
+    <span class="brand">WICKED <b>CLIPS</b> <i>//</i> SCREENSHOT</span>
+    <span class="sep"></span>
+    <div class="group" id="modeGroup">
+      <button id="modeRegion" class="shot-btn mode active" type="button" title="Region — R">Region</button>
+      <button id="fullBtn" class="shot-btn mode" type="button" title="Full screen — F">Full</button>
+      <button id="modeWindow" class="shot-btn mode" type="button" title="Window — W">Window</button>
+    </div>
+    <span class="sep hidden" id="toolSep"></span>
+    <div class="group hidden" id="annotTools">
+      <button id="toolMove" class="shot-btn tool active" type="button" title="Move selection — V">↔ Move</button>
+      <button id="toolPen" class="shot-btn tool" type="button" title="Pen — P">✎ Pen</button>
+      <button id="toolHigh" class="shot-btn tool" type="button" title="Highlighter — H">▧ Mark</button>
+      <button id="toolErase" class="shot-btn tool" type="button" title="Eraser — E">⌫ Erase</button>
+      <span class="swatches" id="swatches"></span>
+      <button id="undoBtn" class="shot-btn" type="button" title="Undo — Ctrl+Z">Undo</button>
+      <button id="clearBtn" class="shot-btn" type="button">Clear</button>
+    </div>
+    <span class="sep"></span>
+    <div class="group timer-group">
+      <span class="tiny">TIMER</span>
+      <select id="delaySel" class="delay-sel" title="Countdown before the frame is refreshed">
+        <option value="0">Off</option><option value="3">3s</option><option value="5">5s</option><option value="10">10s</option>
+      </select>
+      <button id="timerBtn" class="shot-btn" type="button" title="Refresh frame after the countdown">Snap</button>
+    </div>
+    <span class="dims" id="dims"></span>
+    <span class="sep"></span>
+    <button id="exitBtn" class="shot-btn exit" type="button" title="Exit screenshot mode — Esc">✕ Exit</button>
+  </div>
+
+  <div class="window-picker hidden" id="windowPicker">
+    <div class="wp-head"><b>Choose a window</b><button id="wpClose" class="shot-btn" type="button">Back</button></div>
+    <div class="wp-grid" id="wpGrid"></div>
+  </div>
+
+  <div class="review hidden" id="review">
+    <img id="reviewThumb" alt="Capture preview">
+    <div class="review-info"><b id="reviewDims">0 × 0</b><span id="reviewMode">Region</span></div>
+    <button id="reviewDone" class="shot-btn primary" type="button" title="Confirm — Enter">Copy &amp; Save</button>
+    <button id="reviewCopy" class="shot-btn" type="button" title="Copy only — C">Copy</button>
+    <button id="reviewSave" class="shot-btn" type="button" title="Save only — S">Save</button>
+    <button id="reviewText" class="shot-btn" type="button" title="Extract text with OCR">Text</button>
+    <button id="reviewRedo" class="shot-btn" type="button" title="Re-select — Esc">Re-select</button>
+    <button id="reviewCancel" class="shot-btn" type="button">Cancel</button>
+  </div>
+
+  <div class="ocr-panel hidden" id="ocrPanel">
+    <div class="ocr-head"><b>Extracted text</b><button id="ocrCopy" class="shot-btn" type="button">Copy text</button><button id="ocrClose" class="shot-btn" type="button">Close</button></div>
+    <textarea id="ocrText" readonly spellcheck="false" placeholder="No recognizable text was found."></textarea>
+  </div>
+  <div class="busy hidden" id="busy">Working…</div>
+</div>
+<script src="screenshot.js"></script>
+</body>
+</html>

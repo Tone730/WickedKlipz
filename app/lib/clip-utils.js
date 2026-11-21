@@ -1,9 +1,12 @@
 'use strict';
 const DURATIONS=Object.freeze([15,30,60,120,300]);
 const DEFAULT_SETTINGS=Object.freeze({
-  duration:60,discordMB:24,clipHotkey:'CommandOrControl+Shift+S',durationHotkey:'CommandOrControl+Shift+D',bufferHotkey:'CommandOrControl+Shift+R',overlayHotkey:'Alt+Z',bookmarkHotkey:'CommandOrControl+Shift+B',
-  captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:60,quality:'balanced',resolution:'1080p',
-  notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,autoStart:true,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
+  duration:60,discordMB:24,clipHotkey:'CommandOrControl+Shift+S',durationHotkey:'CommandOrControl+Shift+D',bufferHotkey:'CommandOrControl+Shift+R',overlayHotkey:'Alt+Z',bookmarkHotkey:'CommandOrControl+Shift+B',screenshotHotkey:'Super+Shift+S',screenshotFallbackHotkey:'Control+Shift+Alt+S',gameModeHotkey:'Control+Shift+Alt+G',
+  // Lighter out-of-the-box replay: 720p/30 uses a fraction of the CPU of 1080p/60.
+  // The Max Quality preset still switches to native/60 when the PC can afford it.
+  captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
+  shotMode:'region',shotDelay:0,shotCopy:true,
+  notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,autoStart:true,gameMode:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
 // applying a preset goes through the same coordinated restart path as a manual change.
@@ -20,8 +23,10 @@ function normalizeSettings(current,patch={}){
   if('discordMB'in patch&&Number.isFinite(+patch.discordMB))out.discordMB=Math.min(500,Math.max(8,Math.floor(+patch.discordMB)));
   // 0 = keep every clip (unlimited). Otherwise keep the newest N and prune the rest.
   if('maxClips'in patch&&Number.isFinite(+patch.maxClips))out.maxClips=Math.min(1000,Math.max(0,Math.floor(+patch.maxClips)));
-  for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
-  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart'])if(key in patch)out[key]=!!patch[key];
+  for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
+  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart','gameMode','shotCopy'])if(key in patch)out[key]=!!patch[key];
+  if('shotMode'in patch&&['region','full','window'].includes(patch.shotMode))out.shotMode=patch.shotMode;
+  if('shotDelay'in patch&&[0,3,5,10].includes(+patch.shotDelay))out.shotDelay=+patch.shotDelay;
   if('audioMode'in patch&&['none','system','mic','both'].includes(patch.audioMode))out.audioMode=patch.audioMode;
   if('audioDeviceId'in patch&&typeof patch.audioDeviceId==='string'&&patch.audioDeviceId.length<512)out.audioDeviceId=patch.audioDeviceId;
   if('captureMode'in patch&&['desktop','game'].includes(patch.captureMode))out.captureMode=patch.captureMode;

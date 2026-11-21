@@ -96,4 +96,4 @@ window.wicked.on('library',items=>{clips=items;renderClips()});
 window.wicked.on('progress',x=>{$('exportFeedback').classList.remove('hidden');$('exportLabel').textContent=x.label||'Exporting…';$('exportBar').style.width=`${x.value||0}%`});
 (async()=>{try{render(await window.wicked.state());await refreshClips();await refreshAudioDevices()}catch(e){inform('Panel start error: '+msg(e))}})();
 
-setInterval(async()=>{if(document.visibilityState==='visible')try{render(await window.wicked.state())}catch{}},8000);
+setInterval(async()=>{if(document.visibilityState==='visible')try{render(await window.wicked.state())}catch{}},15000);

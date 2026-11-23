@@ -7,7 +7,7 @@ const msg=e=>e instanceof Error?e.message:String(e);
 const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
 const SWATCHES=['#ff4058','#ffd23f','#3fe08c','#3fa9ff','#ffffff','#101014'];
 
-let frame=null,image=null,drag=null,resizing=null,moving=null,drawPointer=null,committing=false;
+let frame=null,image=null,drag=null,resizing=null,moving=null,drawPointer=null,committing=false,snapping=false,pickerRequest=0;
 let mode='region',tool='move',color=SWATCHES[0],strokes=[],selection=null,pending=null,defaultCopy=true;
 
 function busy(on,text){if(text)$('busy').textContent=text;$('busy').classList.toggle('hidden',!on)}
@@ -45,7 +45,8 @@ function applySelection(box){
   can.classList.remove('hidden');can.width=Math.max(1,Math.round(box.width));can.height=Math.max(1,Math.round(box.height));
   can.style.left=box.left+'px';can.style.top=box.top+'px';can.style.width=box.width+'px';can.style.height=box.height+'px';
   can.style.pointerEvents='auto';
-  tag.classList.remove('hidden');tag.textContent=(pending&&pending.source!=='window'?`${toSourceRect(box).width} × ${toSourceRect(box).height}`:'');
+  tag.classList.remove('hidden');
+  if(pending&&pending.source!=='window'){const src=toSourceRect(box);tag.textContent=`${src.width} × ${src.height}`}else tag.textContent='';
   tag.style.left=box.left+'px';tag.style.top=Math.max(0,box.top-27)+'px';
   renderStrokes();
 }
@@ -114,6 +115,7 @@ function enterReview(source,extra){
 }
 function reSelect(){
   if(committing)return;
+  pickerRequest++;
   pending=null;selection=null;strokes=[];
   $('review').classList.add('hidden');$('annotTools').classList.add('hidden');$('toolSep').classList.add('hidden');
   $('ocrPanel').classList.add('hidden');$('windowPicker').classList.add('hidden');
@@ -132,27 +134,32 @@ function setMode(m,save=true){
   if(pending)reSelect();
   if(save)window.wicked.settings({shotMode:m}).catch(()=>{});
   if(m==='window'){openWindowPicker();return}
+  pickerRequest++;
   $('windowPicker').classList.add('hidden');showGuide();
 }
 async function openWindowPicker(){
+  const request=++pickerRequest;
   busy(true,'Listing windows…');
   try{
-    const list=await window.wicked.screenshotWindows(),grid=$('wpGrid');grid.innerHTML='';
+    const list=await window.wicked.screenshotWindows();
+    if(request!==pickerRequest)return;
+    const grid=$('wpGrid');grid.innerHTML='';
     if(!list.length)grid.innerHTML='<div style="padding:20px;color:#b9aeb4">No windows are available.</div>';
     for(const w of list){
       const b=document.createElement('button');b.type='button';b.className='wp-card';
       const img=document.createElement('img');img.src=w.dataUrl;img.alt='';
       const label=document.createElement('span');label.textContent=w.name||'Window';
       b.append(img,label);
-      b.onclick=()=>{$('windowPicker').classList.add('hidden');mode='window';updateModeButtons();enterReview('window',{windowId:w.id,dataUrl:w.dataUrl,width:w.width,height:w.height})};
+      b.onclick=()=>{pickerRequest++;$('windowPicker').classList.add('hidden');mode='window';updateModeButtons();enterReview('window',{windowId:w.id,dataUrl:w.dataUrl,width:w.width,height:w.height})};
       grid.appendChild(b);
     }
     $('windowPicker').classList.remove('hidden');
-  }catch(e){$('guide').textContent='Window list failed: '+msg(e);showGuide()}
+  }catch(e){if(request===pickerRequest){$('guide').textContent='Window list failed: '+msg(e);showGuide()}}
   finally{busy(false)}
 }
 async function snapTimer(){
-  if(committing)return;
+  if(committing||snapping)return;
+  snapping=true;
   const delay=[0,3,5,10].includes(+$('delaySel').value)?+$('delaySel').value:0;
   window.wicked.settings({shotDelay:delay}).catch(()=>{});
   if(delay>0){
@@ -173,7 +180,7 @@ async function snapTimer(){
     $('dims').textContent=`${frame.width} × ${frame.height}`;
     reSelect();
   }catch(e){$('guide').textContent='Could not refresh frame: '+msg(e);$('guide').classList.remove('hidden')}
-  finally{busy(false)}
+  finally{snapping=false;busy(false)}
 }
 async function commit(copy,save){
   if(committing||!pending)return null;
@@ -255,7 +262,7 @@ function wire(){
   $('timerBtn').onclick=snapTimer;
   // Direct IPC, not cancel(): the Exit button must work even during a hung commit.
   $('exitBtn').onclick=()=>window.wicked.cancelScreenshot();
-  $('wpClose').onclick=()=>{$('windowPicker').classList.add('hidden');showGuide()};
+  $('wpClose').onclick=()=>{pickerRequest++;$('windowPicker').classList.add('hidden');showGuide()};
   $('reviewDone').onclick=()=>commitFor('done');
   $('reviewCopy').onclick=()=>commitFor('copy');
   $('reviewSave').onclick=()=>commitFor('save');

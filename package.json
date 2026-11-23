@@ -8,8 +8,7 @@
     "pack": "node tools/pack-asar.js",
     "verify": "node tools/verify.js",
     "smoke": "node tools/smoke.js",
-    "patch": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\patch-installed.ps1",
-    "restore": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\restore-installed.ps1",
+    "deps:app": "npm --prefix app ci",
     "dist": "electron-builder --win --x64 --config electron-builder.yml"
   },
   "devDependencies": {

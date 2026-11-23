@@ -93,7 +93,12 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
   // Both targets feed the same exception/console collectors so neither can hide errors.
   const createCdp = async target => {
     const socket = new WebSocket(target.webSocketDebuggerUrl);
-    await new Promise((res, rej) => { socket.onopen = res; socket.onerror = rej; });
+    // A half-open handshake used to hang the whole run while holding child processes.
+    await new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error('CDP open timeout')), 10000);
+      socket.onopen = () => { clearTimeout(t); res(); };
+      socket.onerror = e => { clearTimeout(t); rej(e); };
+    });
     let seq = 0; const pending = new Map();
     socket.onmessage = event => {
       const m = JSON.parse(event.data);
@@ -239,8 +244,15 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
       if (app.exitCode !== null) return 'minimize quit the app';
       const restoreResult = await ev(`window.wicked.window('show').then(()=>'ok').catch(e=>'ERR:'+e.message)`);
       if (restoreResult !== 'ok') return `restore after minimize failed: ${restoreResult}`;
-      const restoredVisible = await ev(`window.wicked.window('isVisible')`);
-      if (restoredVisible !== true) return `window did not become visible after restore (${restoredVisible})`;
+      // Electron can report isVisible a frame after show(), especially on the first
+      // launch of an installed build. Poll instead of sampling once.
+      let restoredVisible = false;
+      for (let i = 0; i < 30; i++) {
+        await sleep(100);
+        restoredVisible = await ev(`window.wicked.window('isVisible').then(v=>v===true).catch(()=>false)`);
+        if (restoredVisible) break;
+      }
+      if (!restoredVisible) return `window did not become visible after restore (${restoredVisible})`;
       return 'ok';
     })();
     const minResult = await Promise.race([minimizeCheck, sleep(12000).then(() => 'ERR:minimize check timed out')]);
@@ -331,8 +343,13 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
     if (!clip) fail('No clip file appeared');
     const bytes = fs.statSync(clip).size;
     log(`saved: ${path.basename(clip)} (${bytes} bytes)`);
-    const afterSave = await waitForLibrary(3);
-    if (!afterSave) fail('Retention did not settle after the new clip was saved');
+    // Retention deletes files after the catalog update; on a busy disk that can outlast
+    // the original 10s poll. Keep the assertion, give it more room, and log the state.
+    const afterSave = await waitForLibrary(3, 20000);
+    if (!afterSave) {
+      log(`library after save: ${JSON.stringify(await library()).slice(0, 500)}`);
+      fail('Retention did not settle after the new clip was saved');
+    }
     const keptNames = afterSave.map(c => c.name);
     if (!keptNames.includes(path.basename(clip))) fail('New saved clip is missing from the library');
     if (keptNames.includes('seed_1.mkv')) fail('Retention did not evict the next-oldest clip after save');
@@ -514,11 +531,20 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
       }
       const canvasReady = await conn2.ev(`(()=>{const rev=document.getElementById('review'),c=document.getElementById('annotCanvas');return !rev.classList.contains('hidden')&&c.width>0&&c.height>0?'ok':'ERR:no review canvas'})()`);
       if (canvasReady !== 'ok') fail(canvasReady);
-      await conn2.ev(`document.getElementById('toolPen').click()`);
-      await conn2.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x + 30, y: a.y + 30, button: 'left', buttons: 1, clickCount: 1 });
-      await conn2.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: b.x - 30, y: b.y - 30, button: 'left', buttons: 1 });
-      await conn2.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x - 30, y: b.y - 30, button: 'left', buttons: 0, clickCount: 1 });
-      const painted = await conn2.ev(`(()=>{const c=document.getElementById('annotCanvas'),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;for(let i=3;i<d.length;i+=4){if(d[i]>0)return 'ok'}return 'ERR:no pixels'})()`);
+      // Aim at the live annotation canvas, not the original drag coordinates: review
+      // layout can shift by a few pixels between the drag and the pen gesture.
+      let painted = 'ERR:no pixels';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await conn2.ev(`document.getElementById('toolPen').click()`);
+        const cr = JSON.parse(await conn2.ev(`JSON.stringify((()=>{const r=document.getElementById('annotCanvas').getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height}})())`));
+        const p1 = { x: Math.round(cr.left + cr.width * 0.25), y: Math.round(cr.top + cr.height * 0.25) };
+        const p2 = { x: Math.round(cr.left + cr.width * 0.75), y: Math.round(cr.top + cr.height * 0.75) };
+        await conn2.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: p1.x, y: p1.y, button: 'left', buttons: 1, clickCount: 1 });
+        await conn2.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p2.x, y: p2.y, button: 'left', buttons: 1 });
+        await conn2.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: p2.x, y: p2.y, button: 'left', buttons: 0, clickCount: 1 });
+        painted = await conn2.ev(`(()=>{const c=document.getElementById('annotCanvas'),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;for(let i=3;i<d.length;i+=4){if(d[i]>0)return 'ok'}return 'ERR:no pixels'})()`);
+        if (painted === 'ok') break;
+      }
       if (painted !== 'ok') fail('Annotation stroke did not paint');
       log('screenshot annotation: stroke painted');
       // OCR must actually recognize text from a generated image in the packaged build.
@@ -527,7 +553,13 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
       if (String(ocr).startsWith('ERR:')) fail(`OCR failed: ${ocr}`);
       if (!/wicked|ocr|123/i.test(String(ocr))) fail(`OCR did not read the test image: ${ocr}`);
       // The toolbar Exit button must dismiss the selector even from the OCR state.
-      await conn2.ev(`document.getElementById('exitBtn').click()`);
+      // Closing the window can destroy the CDP target before Runtime.evaluate replies,
+      // so bound that call and verify the observable outcome instead of the reply.
+      try {
+        await conn2.call('Runtime.evaluate', {
+          expression: `document.getElementById('exitBtn').click()`, awaitPromise: true, returnByValue: true
+        }, 4000);
+      } catch {}
       await sleep(400);
       if (await screenshotTarget()) fail('Screenshot Exit button did not close the selector');
       log('screenshot exit: toolbar button closed the selector');
@@ -620,6 +652,7 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
     if (app.exitCode !== null && app.exitCode !== 0) fail(`App exited early (${app.exitCode})`);
     if (appErrors.length) fail(`${appErrors.length} error line(s) in app output`);
     if (exceptions.length) fail(`${exceptions.length} renderer exception(s)`);
+    if (consoleErrors.length) fail(`${consoleErrors.length} renderer console error(s)`);
 
     log('SMOKE PASS');
   } catch (e) {

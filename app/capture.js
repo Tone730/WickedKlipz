@@ -2,7 +2,7 @@
 // A small independent renderer dedicated to MediaRecorder. The dashboard can be destroyed
 // when minimized without interrupting the rolling buffer or holding video previews in memory.
 let state=null,stream=null,recorder=null,micStream=null,chunkQueue=Promise.resolve(),stopping=false,pendingBytes=0;
-let starting=false,captureMode='browser',activeAudio=false,container='webm';
+let starting=false,captureMode='browser',activeAudio=false,container='webm',streamAudioContext=null;
 // Live telemetry for the health HUD. All values come from the running MediaRecorder/track,
 // so the panel shows what capture is actually doing rather than what was requested.
 let healthTimer=null,recorderStarted=0,totalBytes=0,lastBytesAt=0,lastBytes=0,droppedChunks=0,encoderLabel='Unknown';
@@ -85,7 +85,6 @@ async function start(){if(recorder||stream||stopping||starting)return;starting=t
     // the old code left a 1s interval running forever against a null recorder.
     clearInterval(healthTimer);healthTimer=null;try{collectHealth()}catch{}}
  finally{starting=false}}
-let streamAudioContext=null;
 async function stop(){if(stopping)return;stopping=true;
  try{if(recorder&&recorder.state!=='inactive'){const r=recorder;const done=new Promise(resolve=>r.addEventListener('stop',resolve,{once:true}));r.stop();await done}await chunkQueue;
   await window.wicked.stop();
@@ -103,8 +102,8 @@ async function chime(){let ctx=null;
   try{const Ctx=window.AudioContext||window.webkitAudioContext;if(!Ctx)return;
     ctx=new Ctx();await ctx.resume();const t=ctx.currentTime;
     for(const [hz,at] of [[880,0],[1320,0.085]]){const osc=ctx.createOscillator(),gain=ctx.createGain();osc.type='sine';osc.frequency.value=hz;gain.gain.setValueAtTime(0.0001,t+at);gain.gain.exponentialRampToValueAtTime(0.11,t+at+0.012);gain.gain.exponentialRampToValueAtTime(0.0001,t+at+0.14);osc.connect(gain).connect(ctx.destination);osc.start(t+at);osc.stop(t+at+0.15)}
-    setTimeout(()=>{try{ctx.close()}catch{}},500);
-  }catch(e){/* audio is a convenience; never break a save because of it */}}
+  }catch(e){/* audio is a convenience; never break a save because of it */}
+  finally{if(ctx)setTimeout(()=>{try{ctx.close()}catch{}},500)}}
 // Microphone level check runs in this already-permissioned, always-on worker. The stream and
 // AudioContext are stopped in finally, so idle cost returns to exactly zero afterwards.
 async function micTest({id}={}){let input=null,ctx=null;

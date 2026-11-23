@@ -51,6 +51,4 @@ nsis:
   allowToChangeInstallationDirectory: true
   artifactName: "WickedClips-Setup-${version}.${ext}"
 
-publish:
-  provider: generic
-  url: https://github.com/wicked-development/wicked-clips/releases/latest/download
+# No publish feed: auto-update is disabled and no GitHub release is published.

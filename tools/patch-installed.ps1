@@ -1,7 +1,15 @@
 param(
   [string]$InstallDir = 'C:\Program Files\Wicked Clips',
-  [string]$PackedDir  = (Join-Path $PSScriptRoot '..\dist-packed')
+  [string]$PackedDir  = (Join-Path $PSScriptRoot '..\dist-packed'),
+  [switch]$AllowIntegrityBreak
 )
+
+# Installed builds verify app.asar integrity at launch. Overwriting it here without a
+# matching integrity resource makes Wicked Clips fail to start. Use the full NSIS installer
+# for installed builds; this script is only for offline dev experiments (see SAFEPOINT.md).
+if ($InstallDir -eq 'C:\Program Files\Wicked Clips' -and -not $AllowIntegrityBreak) {
+  throw 'Refusing to hot-swap the installed build: ASAR integrity is enabled. Reinstall with the NSIS installer, or pass -AllowIntegrityBreak for an offline dev experiment.'
+}
 
 $ErrorActionPreference = 'Stop'
 $ws = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path

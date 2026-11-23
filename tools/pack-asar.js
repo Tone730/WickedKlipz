@@ -17,9 +17,8 @@ const out = path.join(outDir, 'app.asar');
   }
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
-  // ffmpeg.exe is the only native file that must live outside the archive.
-  // matchBase makes the basename glob apply at any depth. OCR assets (worker,
-  // WASM core, traineddata) also need real files outside app.asar.
+  // ffmpeg.exe and the OCR worker/WASM/traineddata files must live outside the archive.
+  // matchBase makes the basename glob apply at any depth.
   await asar.createPackageWithOptions(src, out, {
     unpack: 'ffmpeg.exe',
     unpackDir: '{**/node_modules/tesseract.js,**/node_modules/tesseract.js-core,**/node_modules/bmp-js,**/node_modules/idb-keyval,**/node_modules/is-url,**/node_modules/node-fetch,**/node_modules/opencollective-postinstall,**/node_modules/regenerator-runtime,**/node_modules/tr46,**/node_modules/wasm-feature-detect,**/node_modules/webidl-conversions,**/node_modules/whatwg-url,**/node_modules/zlibjs,tessdata}'

@@ -107,7 +107,7 @@ for (const [label, ok] of [['Updater off (dev)', updaterOff], ['Clip retention',
 const bookmarkRebind = /'overlayHotkey','bookmarkHotkey'/.test(mainSrc) && /'overlayHotkey','bookmarkHotkey'/.test(rendererSrc);
 const sideBookmarkInput = /\['sideBookmarkHotkey','bookmarkHotkey'\]/.test(overlaySrc);
 const sideNullPreview = /if\(!uri\|\|clipId!==id\)return;/.test(overlaySrc);
-const favoriteThumbs = /function renderFavorites[\s\S]*decorateThumbnail\(media,c\.id\)/.test(rendererSrc) && /isStill\(c\)\?document\.createElement\('img'\):document\.createElement\('video'\)/.test(rendererSrc);
+const favoriteThumbs = /function renderFavorites[\s\S]{0,1800}decorateThumbnail\(media,c\.id\)/.test(rendererSrc) && /isStill\(c\)\?document\.createElement\('img'\):document\.createElement\('video'\)/.test(rendererSrc);
 const safeRename = /path\.resolve\(target\)!==path\.resolve\(c\.path\)/.test(mainSrc);
 for (const [label, ok] of [['Bookmark hotkey rebind', bookmarkRebind && sideBookmarkInput], ['Side preview null guard', sideNullPreview], ['Favorite thumbnails', favoriteThumbs], ['No-op rename safety', safeRename]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
@@ -188,7 +188,10 @@ const shotWatchdog = /function withTimeout\(promise,ms,message\)/.test(mainSrc)
   && /guardedShot\(ev,fn,ms=30000\)/.test(mainSrc)
   && /closeScreenshot\(\);reject/.test(mainSrc)
   && /withTimeout\(screenshotWindowSources\(\),15000/.test(mainSrc)
-  && /ipcMain\.on\('screenshot-cancel',\(\)=>/.test(mainSrc);
+  && /ipcMain\.on\('screenshot-cancel',ev=>\{if\(!screenshotSource\(ev\)\)return;screenshotCommitting=false;closeScreenshot\(\)\}\)/.test(mainSrc)
+  && /screenshotGeneration\+\+/.test(mainSrc)
+  && /if\(generation!==screenshotGeneration\)return;/.test(mainSrc)
+  && /current\.on\('closed',\(\)=>\{if\(screenshotWin===current\)closeScreenshot\(\)\}\)/.test(mainSrc);
 
 // Game Mode is the "don't interrupt my game" contract: pause capture, silence every
 // surface, release global keys except the resume key, and add an explicit stop command.
@@ -198,15 +201,19 @@ const gameMode = /gameMode:false/.test(utilsSrc)
   && /gameModeActive=\(\)=>!!settings\.gameMode/.test(mainSrc)
   && /function toggleGameMode\(\)/.test(mainSrc)
   && /function applyGameMode\(\)/.test(mainSrc)
-  && /gameModeResumeCapture=recording/.test(mainSrc)
-  && /if\(gameModeResumeCapture\)requestCaptureStart\(\)/.test(mainSrc)
+  && /gameModeResumeCapture=captureDesired/.test(mainSrc)
+  && /if\(captureDesired\)requestCaptureStop\(\)/.test(mainSrc)
+  && /function requestCaptureToggle\(\)\{const want=!captureDesired/.test(mainSrc)
+  && /if\(!gameModeActive\(\)\)captureDesired=true/.test(mainSrc)
   && /quiet=!!recording\|\|gameModeActive\(\)/.test(mainSrc)
   && /Paused in Game Mode/.test(mainSrc)
   && /action==='stop'/.test(captureSrc)
   && /!state\.settings\.gameMode/.test(captureSrc)
+  && /captureWin!==w\)return/.test(mainSrc)
   && /id="gameMode"/.test(indexSrc)
+  && /id="gameModeToggle"/.test(indexSrc)
   && /id="gameModeHotkey"/.test(indexSrc)
-  && /gameMode:\$\('gameMode'\)\.checked/.test(rendererSrc);
+  && /gameMode:\$\('gameModeToggle'\)\.checked/.test(rendererSrc);
 
 // Idle/performance contract: the hidden capture worker must stay punctual, but everything
 // else is lighter — 1s chunks, 2s health, no focus-stealing panel, slower panel poll,
@@ -255,12 +262,22 @@ const saveWindowFrozen = /const requestedAt=Date\.now\(\);\s*const segments=sele
 const screenshotBlurGuard = /current\.on\('blur',\(\)=>\{if\(screenshotWin===current&&!screenshotCommitting&&!screenshotSuspended\)closeScreenshot\(\)\}\)/.test(mainSrc) && /async function guardedShot/.test(mainSrc) && /screenshotCommitting=true;[\s\S]{0,500}screenshotCommitting=false/.test(mainSrc);
 const rendererIpcCatch = /window\.wicked\.side\(\)\.catch/.test(rendererSrc) && /window\.wicked\.openFolder\(\)\.catch/.test(rendererSrc);
 const smokeSrc = fs.readFileSync(path.join(root, 'tools', 'smoke.js'), 'utf8');
-const smokeRuntimeGuards = /async function waitForNoChildren/.test(smokeSrc) && /const liveChildren = await waitForNoChildren\(app\.pid\)/.test(smokeSrc) && /1920 \/ sourceW, 1080 \/ sourceH/.test(smokeSrc) && /const call = \(method, params = \{\}, timeoutMs = 60000\)/.test(smokeSrc);
-const deadCodeGone = !/\bqualityBitrate\b/.test(rendererSrc) && !/\bcaptureConstraints\b/.test(rendererSrc) && !/ui-suspended/.test(preloadSrc + rendererSrc) && !/mediaBitrate/.test(utilsSrc) && !/\.clip-glyph\.still\.off/.test(fs.readFileSync(path.join(working, 'styles.css'), 'utf8'));
+const smokeRuntimeGuards = /async function waitForNoChildren/.test(smokeSrc) && /const liveChildren = await waitForNoChildren\(app\.pid\)/.test(smokeSrc) && /1920 \/ sourceW, 1080 \/ sourceH/.test(smokeSrc) && /const call = \(method, params = \{\}, timeoutMs = 60000\)/.test(smokeSrc) && /CDP open timeout/.test(smokeSrc) && /if \(consoleErrors\.length\) fail\(/.test(smokeSrc);
+const deadCodeGone = !/\bqualityBitrate\b/.test(rendererSrc) && !/\bcaptureConstraints\b/.test(rendererSrc) && !/ui-suspended/.test(preloadSrc + rendererSrc) && !/mediaBitrate/.test(utilsSrc) && !/\.clip-glyph\.still\.off/.test(stylesSrc);
+// Duplicate DOM ids silently break getElementById: the Settings Game Mode checkbox shared
+// an id with the capture-source button, so its toggle could never be saved.
+const uniqueDomIds = (() => {
+  const ids = [...indexSrc.matchAll(/id="([^"]+)"/g)].map(m => m[1]);
+  return ids.length > 0 && new Set(ids).size === ids.length;
+})();
+// CSP is style-src 'self': the Discord glyph must be styled in CSS. An inline style
+// attribute is blocked by Chromium and shows up as a renderer console error.
+const cspInlineStyleGone = !/<symbol id="i-discord"[^>]*style=/.test(indexSrc)
+  && /#i-discord path\{fill:currentColor;stroke:none\}/.test(stylesSrc);
 const ffmpegStaticExcluded = (() => {
   const yml = fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8');
   return /!\*\*\/node_modules\/ffmpeg-static\/\*\*\/\*/.test(yml)
-    && !/asarUnpack:[\s\S]*ffmpeg-static/.test(yml)
+    && !/ffmpeg-static/.test(yml.split('asarUnpack:')[1]?.split(/\n\S/)[0] || '')
     && /asarUnpack:/.test(yml)
     && /tesseract\.js/.test(yml)
     && /tessdata/.test(yml);
@@ -280,6 +297,7 @@ for (const [label, ok] of [
   ['Screenshot cancel safety', shotCancelFixed], ['Selector drag cleanup', shotDragCleanup],
   ['Queued save time frozen', saveWindowFrozen], ['Screenshot blur guard', screenshotBlurGuard],
   ['Renderer IPC catches', rendererIpcCatch], ['Smoke runtime guards', smokeRuntimeGuards],
+  ['Unique DOM ids', uniqueDomIds], ['CSP inline styles', cspInlineStyleGone],
   ['Dead code removed', deadCodeGone],
   ['Dev FFmpeg excluded', ffmpegStaticExcluded], ['OCR unpack tree', ocrUnpackComplete]
 ]) {

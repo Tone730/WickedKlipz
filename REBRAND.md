@@ -839,3 +839,64 @@ Code commit: `d3bffd0`
 | `dist/win-unpacked/resources/app.asar` | `D1E50D610AD49DDD4B5B9621CF82BFB37207FC21F6FA623B7E59BE757E2F8DC0` |
 | `dist-packed/app.asar` (hot-swap ASAR) | `02b9a10d4f718e3863b3b2647a74a577dacbe9e38341925d02f2d37095eb59e4` |
 
+## Final audit fixes and re-promotion (2026-11-23)
+
+Code commit: `dd3da06736a2364a8690308d40aba2d3a3b24d88`
+
+### Fixed / hardened
+
+1. **Game Mode state is now intent-based.** `captureDesired` tracks what the
+   user asked for instead of `recording` telemetry, so a start that is still in
+   flight cannot escape the pause. Toggle sends explicit `start`/`stop`, and
+   the serialized capture-worker queue lets a queued stop win after an early
+   start. `recordReady()` adopts auto-start intent but cannot overwrite a Game
+   Mode pause. A replaced capture renderer can no longer burn the restart
+   budget of its healthy replacement.
+2. **Settings Game Mode toggle actually works.** The capture-source button
+   keeps `#gameMode`; the settings checkbox is now `#gameModeToggle`. A guard
+   rejects any duplicate DOM ids in `index.html`.
+3. **CSP stays strict.** The Discord glyph's inline `style` moved to CSS, so
+   `style-src 'self'` is not violated. The dead "PUSH_UPDATE" text is gone and
+   the button is visibly `UPDATES OFF` and disabled.
+4. **Screenshot lifecycle is tighter.** Sender validation on cancel, an open
+   generation guard against a late desktop frame, unified teardown on `closed`,
+   a window-picker request token, a Timer Snap re-entry guard, and one geometry
+   calculation per size readout. The stale `media-src` directive and the
+   contradictory `Re-select — Esc` tooltip were removed.
+5. **QA can no longer false-pass.** Renderer `console.error` output is fatal,
+   CDP handshakes have a deadline, Exit/restore/annotation/retention polls are
+   bounded, and annotation gestures target the live canvas. Three intermittent
+   harness timing races were fixed in `smoke.js`; no app behavior was relaxed.
+6. **Packaging cleanup.** The unused GitHub publish feed is removed,
+   `npm run patch` / `npm run restore` are gone, both procedural scripts now
+   refuse to hot-swap an integrity-protected installed build unless explicitly
+   overridden, `npm run deps:app` was added, and the unused ignored
+   `_installer_payload\` staging tree (~756 MB) was deleted.
+
+### Verification
+
+- `node --check` clean on all first-party app/tool sources; `git diff --check`
+  clean.
+- `npm run verify`: all guards OK, including new unique-DOM-id, CSP, Game Mode
+  intent, screenshot generation, capture-worker identity and smoke-failure
+  guards.
+- `npm run pack` and `npm run dist`: OK with Electron 45.2.3, electron-builder
+  26.18.0, `@electron/asar` 4.3.2, FFmpeg 6.1.1 and Node v26.13.1.
+- Three consecutive non-overlapping packaged `npm run smoke` runs: **SMOKE PASS**,
+  with 0 app/renderer/console errors and no surviving processes.
+- Elevated silent NSIS reinstall: exit `0`; installed ASAR byte-identical to
+  `dist/win-unpacked/resources/app.asar`.
+- Installed build `npm run smoke`: **SMOKE PASS** with the same coverage; 0
+  app/renderer/console errors and no lingering Wicked Clips, FFmpeg or
+  WickedAudio processes.
+- Desktop and Start Menu shortcuts target
+  `C:\Program Files\Wicked Clips\Wicked Clips.exe`.
+- ASAR integrity remains enabled: installed builds are updated with the full
+  NSIS installer, never an ASAR hot-swap.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `75ACC24B762E5BE9970DECF8A08F887171F05AC5CCCAA702B82F4857A5FE7C12` |
+| `dist/win-unpacked/resources/app.asar` | `3A66BAA50991B8CEDE67BDA8EA4E005228C3BD46C17596B561267AC4F5C6A623` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `E4C7072821CC212FFC4BF06E2788A6199430BDE86F144528CE2516FB659A3F69` |
+

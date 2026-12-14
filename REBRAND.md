@@ -900,3 +900,56 @@ Code commit: `dd3da06736a2364a8690308d40aba2d3a3b24d88`
 | `dist/win-unpacked/resources/app.asar` | `3A66BAA50991B8CEDE67BDA8EA4E005228C3BD46C17596B561267AC4F5C6A623` |
 | `dist-packed/app.asar` (hot-swap ASAR) | `E4C7072821CC212FFC4BF06E2788A6199430BDE86F144528CE2516FB659A3F69` |
 
+## Crash and save hardening with re-promotion (2026-12-14)
+
+Code commit: `ae0276a7e47f63d826250e97c83ff71f08c2d1be`
+
+### Fixed / enhanced
+
+1. **Unexpected errors no longer take the app down.** The main process now
+   contains `uncaughtException` and `unhandledRejection`, records the reason,
+   rate-limits the notification, and keeps replay capture alive. Both the
+   dashboard and hidden capture worker report their own script errors and
+   rejected promises instead of failing silently; dashboard error toasts stay
+   hidden while recording so saved clips remain clean.
+2. **A dead dashboard is rebuilt.** A genuine dashboard renderer exit is now
+   rate-limited and followed by a bounded reload from the tray, matching the
+   capture worker's existing recovery behavior.
+3. **Short replay buffers save reliably.** Segment selection excludes the
+   segment FFmpeg is still writing only when a completed segment exists; if
+   the buffer is very short, it falls back to the latest segment instead of
+   reporting a false "warming up" failure. The queued job re-applies the same
+   choice at execution time, preserving the frozen request time for bookmarks
+   and clip metadata.
+4. **Save failures are visible and diagnosable.** The latest save error is
+   captured, cleared on success, surfaced in state and Diagnostics, and
+   verified by static guards alongside the crash/recovery paths.
+
+### Verification
+
+- `node --check` clean on all first-party app/tool sources; `git diff --check`
+  clean.
+- `npm run verify`: all guards OK, including new Crash guards, Save failure
+  visibility and the updated frozen replay-window check.
+- `npm run pack` and `npm run dist`: OK with Electron 45.2.3, electron-builder
+  26.18.0, `@electron/asar` 4.3.2, FFmpeg 6.1.1 and Node v26.13.1.
+- Three consecutive non-overlapping packaged `npm run smoke` runs: **SMOKE
+  PASS** each, including real save/FFmpeg decode, screenshot Exit/OCR/timer/
+  window/annotation coverage, and Game Mode pause/resume; 0 app, renderer and
+  console errors; no surviving processes.
+- Elevated silent NSIS reinstall: exit `0`; installed ASAR byte-identical to
+  `dist/win-unpacked/resources/app.asar`.
+- Installed build `npm run smoke`: **SMOKE PASS** with the same coverage; 0
+  app/renderer/console errors and no lingering Wicked Clips, FFmpeg or
+  WickedAudio processes.
+- Desktop and Start Menu shortcuts target
+  `C:\Program Files\Wicked Clips\Wicked Clips.exe`.
+- Auto-update stays off; `CHECK UPDATES` stays disabled; no release was
+  published and no signing certificate was used.
+
+| Artifact | SHA-256 |
+|---|---|
+| `dist/WickedClips-Setup-1.0.0.exe` | `F4A522C35713F4F05CB218FE2C0F4388D1A6AB981708CA860F796969D19E70C1` |
+| `dist/win-unpacked/resources/app.asar` (same as installed) | `AA0AC97E4243BB4B59C0646C46BD2ECA45B88AAABC344CB4FEA71501B1254170` |
+| `dist-packed/app.asar` (hot-swap ASAR) | `15DD520C00A2A4C9219A7CCE10A641D5C98152230C82E838CCF640FAED95145A` |
+

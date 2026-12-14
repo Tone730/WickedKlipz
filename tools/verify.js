@@ -119,7 +119,7 @@ for (const [label, ok] of [['Bookmark hotkey rebind', bookmarkRebind && sideBook
 const librarySearch = /id="clipSearch"/.test(indexSrc) && /id="clipSort"/.test(indexSrc) && /function visibleClips/.test(rendererSrc) && /\$\('clipSearch'\)\.addEventListener\('input'/.test(rendererSrc);
 const stylesSrc = fs.readFileSync(path.join(working, 'styles.css'), 'utf8');
 const favoriteHygiene = /favorite-slot/.test(rendererSrc) && /fav-remove/.test(rendererSrc) && /\.fav-remove/.test(stylesSrc) && /function persistFavorites/.test(rendererSrc);
-const batchVisible = /for\(const c of visibleClips\(\)\)/.test(rendererSrc);
+const batchVisible = /for\(const c of visibleClips\(\)\)/.test(rendererSrc) && /Select (all|shown)/.test(indexSrc);
 const retentionVisible = /maxClips:Number\(settings\.maxClips\)/.test(mainSrc) && /KEEP \$\{cap\}/.test(rendererSrc) && /\['Retention',d\.maxClips/.test(rendererSrc);
 for (const [label, ok] of [['Library search/sort', librarySearch], ['Favorite hygiene', favoriteHygiene], ['Batch select visible', batchVisible], ['Retention visibility', retentionVisible]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
@@ -136,7 +136,9 @@ const clipboard = /ipcMain\.handle\('copy-clip-image'/.test(mainSrc) && /call\('
 const saveSound = /soundAlerts:true/.test(utilsSrc) && /'soundAlerts'/.test(utilsSrc) && /settings\.soundAlerts/.test(mainSrc) && /action==='chime'/.test(captureSrc) && /id="soundAlerts"/.test(indexSrc) && /soundAlerts:\$\('soundAlerts'\)/.test(rendererSrc);
 const micTest = /ipcMain\.handle\('mic-test'/.test(mainSrc) && /action==='mic-test'/.test(captureSrc) && /call\('mic-test'/.test(preloadSrc) && /id="micTestBtn"/.test(indexSrc) && /function testMic/.test(rendererSrc);
 const relativeTime = /function relative\(/.test(rendererSrc) && /relative\(clip\.created\)/.test(rendererSrc) && /relative\(c\.created\)/.test(rendererSrc);
-for (const [label, ok] of [['Recently Deleted', trash], ['Storage breakdown', storage], ['Clipboard image/link', clipboard], ['Save sound', saveSound], ['Microphone test', micTest], ['Relative timestamps', relativeTime]]) {
+const batchTrash = /async function batchTrash/.test(rendererSrc) && /batchTrashBtn/.test(indexSrc) && /clearBatchSelection/.test(rendererSrc);
+const openUserData = /ipcMain\.handle\('open-user-data'/.test(mainSrc) && /openUserData:/.test(preloadSrc) && /diagOpenUserData/.test(indexSrc);
+for (const [label, ok] of [['Recently Deleted', trash], ['Storage breakdown', storage], ['Clipboard image/link', clipboard], ['Save sound', saveSound], ['Microphone test', micTest], ['Relative timestamps', relativeTime], ['Batch trash/clear', batchTrash], ['Open app data', openUserData]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
 }

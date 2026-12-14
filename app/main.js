@@ -854,6 +854,7 @@ function diagnostics(){const m=metrics();return {
   app:'Wicked Clips 1.0.0',electron:process.versions.electron,chrome:process.versions.chrome,node:process.versions.node,
   os:`${os.type()} ${os.release()} (${os.arch()})`,ffmpeg:ffmpegVersion(),encoder:exportEncoder,
   audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,lastSaveError,
+  captureDesired,recording,gameMode:!!settings.gameMode,
   userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,
   packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length
 }}
@@ -930,6 +931,7 @@ ipcMain.handle('copy-clip-image',(_e,id)=>copyClipImage(id));
 // default input that capture uses, because Windows input IDs are a different namespace.
 ipcMain.handle('mic-test',()=>captureRequest('mic-test',{},{returnValue:true,timeout:15000,timeoutMessage:'Microphone test timed out.'}));
 ipcMain.handle('choose-folder',async()=>{const p=await dialog.showOpenDialog(side?.isVisible()?side:win,{properties:['openDirectory','createDirectory']});return p.canceled?null:p.filePaths[0]});ipcMain.handle('open-folder',()=>shell.openPath(outputDir()));
+ipcMain.handle('open-user-data',()=>shell.openPath(pathBase()));
 ipcMain.handle('side',()=>toggleSide());ipcMain.handle('side-hide',()=>slide(false));ipcMain.handle('toggle-capture',()=>{requestCaptureToggle();return true});
 ipcMain.handle('window',(_e,action)=>{
   // State probes let the smoke test prove this is a real minimize, not hide/no-op.

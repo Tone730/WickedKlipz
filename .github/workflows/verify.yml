@@ -1,0 +1,28 @@
+name: verify
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install app deps
+        run: npm run deps:app
+      - name: Syntax check
+        shell: pwsh
+        run: |
+          node --check app/main.js
+          node --check app/preload.js
+          node --check app/renderer.js
+          node --check app/capture.js
+          node --check app/overlay.js
+          node --check app/screenshot.js
+      - name: Verify
+        run: npm run verify

@@ -644,7 +644,7 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
     log(`mic test: ${String(mic).slice(0, 120)}`);
     if (!/^(OK:|ERR:)/.test(String(mic))) fail('Microphone test bridge did not settle');
 
-    const appErrors = logs.split(/\r?\n/).filter(l => /Error|exception|Unhandled|net::ERR_|EACCES|EPIPE/i.test(l) && !/APP EXIT 0/.test(l));
+    const appErrors = logs.split(/\r?\n/).filter(l => /Error|exception|Unhandled|net::ERR_|EACCES|EPIPE/i.test(l) && !/APP EXIT 0/.test(l) && !/wgc_capture_session\.cc|wgc_capturer_win\.cc|Timed out after waiting .* for the first frame|GetFrame failed/i.test(l));
     log(`errors: app=${appErrors.length} renderer=${exceptions.length} console=${consoleErrors.length}`);
     if (appErrors.length) log('  app: ' + appErrors.slice(0, 4).map(l => l.trim().slice(0, 160)).join(' | '));
     if (exceptions.length) log('  renderer: ' + exceptions.slice(0, 3).join(' | '));

@@ -1,77 +1,84 @@
-# Wicked Clips 1.0.0
+# Wicked Clips
 
-A fully rebranded, enhanced build of the recovered Aero Clips 0.8.3 desktop
-recorder. Same capture engine and feature set, new identity, better reliability.
+Wicked Clips is a Windows desktop replay recorder and screenshot tool (Electron). It keeps a rolling replay buffer, saves clips on demand, exports Discord-ready media, and includes a frozen-frame screenshot workflow.
 
-> **This is the working copy.** Do not modify the two safepoints:
-> `C:\Users\Wick\AeroClips-RE` (SAFEPOINT A) and
-> `C:\Users\Wick\WickedClips-SAFEPOINT` (SAFEPOINT B). See `REBRAND.md`.
+> Public source/build workspace for `https://github.com/Tone730/WickedKlipz`.
+> The working copy is `C:\Users\Wick\WickedClips`. `C:\Users\Wick\AeroClips-RE` and `C:\Users\Wick\WickedClips-SAFEPOINT` are local fallback safepoints and are not part of normal development.
 
-## Provenance
+## What it does
 
-| Item | Value |
-|---|---|
-| Original installer | `C:\Users\Wick\Downloads\AeroClips-Setup-0.8.3.exe` |
-| Original `app.asar` SHA-256 | `45ba959c2838f0c3942abad18a3f0c1bff3553c4e6a8aa2f722c11b44734ab0d` |
-| Runtime | Electron 45.2.3 / Chromium 156.0.8078.80 |
-| Toolchain | Node/npm, `@electron/asar` 4.3.2, `electron-builder` 26.18.0 |
-| App ID | `com.wickeddevelopment.clips` |
-| Version | 1.0.0 |
+- **Instant replay buffer**: record desktop/game audio+video in the background and save the last N seconds.
+- **Game Mode**: pauses capture, silences alerts, and releases hotkeys except resume.
+- **Clip library**: preview, rename, favorite, trash/restore, batch export, and storage breakdown.
+- **Exports**: Discord MP4, GIF, and 9:16 vertical exports with optional frame-accurate trim.
+- **Screenshots**: frozen-frame region/full/window capture with annotation and local OCR.
+- **Diagnostics**: live capture health, encoder/backend info, export test, and copyable report.
 
-The original JavaScript was plain, unminified source inside the shipped ASAR —
-no decompilation was required. The `AeroAudio.exe` helper is native PE32+ x64
-with no CLI metadata, so only its filename was rebranded; its binary is reused.
+## Safety / product constraints
 
-## Layout
+- Auto-update is **off**. The in-app update check is disabled until a real signed release channel is intentionally configured.
+- No code signing is configured until an EV certificate is purchased.
+- ASAR integrity is enabled in packaged builds. Installed builds must be updated with the full NSIS installer (no hot-swap patching of installed app.asar).
+- Full-desktop captures must stay clean: no app UI/overlay/error toast should be baked into saved clips.
 
-```
-WickedClips/
-├─ app/                  working application source (edit this)
-│  ├─ main.js            Electron main: lifecycle, FFmpeg pipeline, IPC, tray, updates
-│  ├─ preload.js         contextBridge API window.wicked
-│  ├─ capture.js         hidden MediaRecorder worker
-│  ├─ renderer.js        dashboard UI
-│  ├─ overlay.js         side panel UI
-│  ├─ lib/               settings, segment selection, updater
-│  ├─ assets/icon.ico    W logo (16–256 px)
-│  └─ node_modules/      runtime deps
-├─ bin/                  ffmpeg.exe, WickedAudio.exe
-├─ tools/                pack / patch / restore / verify / rebrand scripts
-├─ _original/            pristine 0.8.3 ASAR + saved REA evidence bundle
-├─ _installer_payload/   fully extracted original NSIS payload
-├─ electron-builder.yml  installer build config
-└─ REBRAND.md            change log, test checklist, safepoint promotion rules
-```
+## Requirements
+
+- Windows (primary target)
+- Node.js/npm
+- The app bundles/uses FFmpeg from `bin/` and packaged resources.
 
 ## Commands
 
 ```powershell
-npm install      # install pinned toolchain
-npm run dev      # launch from source
-npm run pack     # rebuild dist-packed/app.asar (+ unpacked FFmpeg)
-npm run patch    # hot-swap into C:\Program Files\Wicked Clips (admin required)
-npm run restore  # restore the installed app to the original 0.8.3 ASAR
-npm run dist     # build dist/WickedClips-Setup-1.0.0.exe
-npm run verify   # integrity and branding checks
+npm install
+npm run deps:app
+npm run dev
+npm run verify
+npm run pack
+npm run dist
+npm run smoke
 ```
 
-## Where to change things
+Useful notes:
+- `npm run verify` runs static integrity/branding/guard checks.
+- `npm run smoke` launches a packaged build from `dist/win-unpacked` by default.
+- For installed smoke testing, set `WC_SMOKE_EXE` and `WC_SMOKE_FFMPEG`.
+- Do not run overlapping smoke sessions; each uses a temporary profile but real capture/export is still expensive.
 
-| Goal | File |
+## Project layout
+
+```text
+WickedClips/
+  app/                  Electron app source (main/preload/renderers/libs/assets)
+  tools/                pack/verify/smoke/hash scripts
+  build/                build resources
+  bin/                  local helper binaries (not committed)
+  dist/                 installer/build output (not committed)
+  dist-packed/          packed app.asar output (not committed)
+  electron-builder.yml  packaging config
+  README.md
+  REBRAND.md            detailed change/QA/promotion log
+```
+
+## Development map
+
+| Area | Files |
 |---|---|
-| Branding text, titles, tooltips | `app/*.js`, `app/*.html`, `app/*.css` |
-| W logo / app icon | `app/assets/icon.ico`, `.logo-emblem`, `.side-logo`, `.rail-crown` |
-| Defaults, replay durations, bitrate | `app/lib/clip-utils.js` |
-| Capture / audio / export pipeline | `app/main.js`, `app/capture.js` |
-| Library UI, rename, storage readout | `app/renderer.js`, `app/index.html` |
-| Segment retention | `app/lib/segments.js` |
-| Update feed | `app/lib/updater.js`, `electron-builder.yml`, `_original/app-update.yml` |
+| Main process / capture / exports / tray / hotkeys | `app/main.js` |
+| Preload bridge | `app/preload.js` |
+| Dashboard UI | `app/renderer.js`, `app/index.html`, `app/styles.css` |
+| Capture worker | `app/capture.js`, `app/capture.html` |
+| Side panel | `app/overlay.js`, `app/overlay.html` |
+| Screenshot selector | `app/screenshot.js`, `app/screenshot.html`, `app/screenshot.css` |
+| Shared settings/clip/segment/updater logic | `app/lib/` |
+| QA guards / smoke / packing | `tools/` |
 
-## Notes
+## Support
 
-- Settings and clips live in `%APPDATA%\wicked-clips` — separate from the
-  original app, so no existing user data is touched.
-- `WickedAudio.exe` is the original native WASAPI helper under a new filename.
-  Per-device audio changes require rebuilding that helper separately.
-- The update feed points at a placeholder Wicked Clips release channel. Publish
-  your own release before relying on auto-update.
+- Discord: https://discord.gg/YwNQdu5pyh
+- Issues: https://github.com/Tone730/WickedKlipz/issues
+
+## License
+
+Copyright (c) Wicked Development. All rights reserved.
+See [LICENSE](LICENSE).

@@ -258,8 +258,17 @@ const sideFpsFixed = /for="sideFpsSelect"/.test(overlayHtml) && /id="sideFpsSele
 const exportRecentFixed = /latestExportClip=latest\|\|null/.test(overlaySrc) && /\$\('exportRecent'\)\.onclick=\(\)=>\{const c=latestExportClip/.test(overlaySrc) && /if\(id===clipId\)\{try\{trim=readTrim\(\)\}/.test(overlaySrc);
 const shotCancelFixed = /function cancel\(\)\{window\.wicked\.cancelScreenshot\(\)\}/.test(shotJs) && /pointercancel/.test(shotJs);
 const shotDragCleanup = /document\.addEventListener\('pointercancel'/.test(shotJs) && /drag=null;resizing=null;moving=null;drawPointer=null/.test(shotJs) && /if\(box\.width<8\|\|box\.height<8\)/.test(shotJs);
-const saveWindowFrozen = /const requestedAt=Date\.now\(\);\s*const segments=selectSegments\(listSegments\(ctx\.dir\),settings\.duration,requestedAt,true\)/.test(mainSrc) && /clipStart=requestedAt-seconds\*1000/.test(mainSrc) && /created:requestedAt/.test(mainSrc);
+const saveWindowFrozen = /const requestedAt=Date\.now\(\);[\s\S]{0,500}selectSegments\(listSegments\(ctx\.dir\),settings\.duration,requestedAt,recording\)/.test(mainSrc) && /clipStart=requestedAt-seconds\*1000/.test(mainSrc) && /created:requestedAt/.test(mainSrc) && /if\(!segments\.length\)segments=selectSegments\(listSegments\(ctx\.dir\),settings\.duration,requestedAt,false\)/.test(mainSrc);
 const screenshotBlurGuard = /current\.on\('blur',\(\)=>\{if\(screenshotWin===current&&!screenshotCommitting&&!screenshotSuspended\)closeScreenshot\(\)\}\)/.test(mainSrc) && /async function guardedShot/.test(mainSrc) && /screenshotCommitting=true;[\s\S]{0,500}screenshotCommitting=false/.test(mainSrc);
+// Unexpected work must never take down the app or silently lose a clip: main-process
+// errors are contained, both renderers report their own failures, a dead dashboard is
+// rebuilt with a bound, and save failures are visible in Diagnostics.
+const crashGuards = /process\.on\('uncaughtException'/ .test(mainSrc) && /process\.on\('unhandledRejection'/.test(mainSrc)
+  && /window\.addEventListener\('error'/.test(captureSrc) && /window\.addEventListener\('unhandledrejection'/.test(captureSrc)
+  && /window\.addEventListener\('error'/.test(rendererSrc) && /window\.addEventListener\('unhandledrejection'/.test(rendererSrc)
+  && /function errorToast/.test(rendererSrc) && /!state\?\.recording&&!state\?\.settings\?\.gameMode/.test(rendererSrc)
+  && /dashboardRestarts/.test(mainSrc) && /Dashboard renderer gone/.test(mainSrc);
+const saveFailureVis = /lastSaveError/.test(mainSrc) && /lastSaveError/.test(rendererSrc) && /lastSaveError=error\(e\)/.test(mainSrc);
 const rendererIpcCatch = /window\.wicked\.side\(\)\.catch/.test(rendererSrc) && /window\.wicked\.openFolder\(\)\.catch/.test(rendererSrc);
 const smokeSrc = fs.readFileSync(path.join(root, 'tools', 'smoke.js'), 'utf8');
 const smokeRuntimeGuards = /async function waitForNoChildren/.test(smokeSrc) && /const liveChildren = await waitForNoChildren\(app\.pid\)/.test(smokeSrc) && /1920 \/ sourceW, 1080 \/ sourceH/.test(smokeSrc) && /const call = \(method, params = \{\}, timeoutMs = 60000\)/.test(smokeSrc) && /CDP open timeout/.test(smokeSrc) && /if \(consoleErrors\.length\) fail\(/.test(smokeSrc);
@@ -296,6 +305,7 @@ for (const [label, ok] of [
   ['Side FPS selector', sideFpsFixed], ['Side export target', exportRecentFixed],
   ['Screenshot cancel safety', shotCancelFixed], ['Selector drag cleanup', shotDragCleanup],
   ['Queued save time frozen', saveWindowFrozen], ['Screenshot blur guard', screenshotBlurGuard],
+  ['Crash guards', crashGuards], ['Save failure visibility', saveFailureVis],
   ['Renderer IPC catches', rendererIpcCatch], ['Smoke runtime guards', smokeRuntimeGuards],
   ['Unique DOM ids', uniqueDomIds], ['CSP inline styles', cspInlineStyleGone],
   ['Dead code removed', deadCodeGone],

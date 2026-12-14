@@ -7,6 +7,8 @@ let starting=false,captureMode='browser',activeAudio=false,container='webm',stre
 // so the panel shows what capture is actually doing rather than what was requested.
 let healthTimer=null,recorderStarted=0,totalBytes=0,lastBytesAt=0,lastBytes=0,droppedChunks=0,encoderLabel='Unknown';
 const error=e=>e instanceof Error?e.message:String(e);
+window.addEventListener('error',ev=>{try{window.wicked.captureWarning('Capture worker error: '+error(ev.error||ev.message||'unknown'))}catch{}});
+window.addEventListener('unhandledrejection',ev=>{try{window.wicked.captureWarning('Capture worker rejection: '+error(ev.reason||'unknown'))}catch{}});
 function collectHealth(){
   const track=stream?.getVideoTracks?.()[0];let fps=null,width=null,height=null;
   if(track){const settings=track.getSettings?.()||{};fps=settings.frameRate;width=settings.width;height=settings.height}

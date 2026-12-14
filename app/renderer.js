@@ -15,6 +15,11 @@ function relative(t){const ms=Date.now()-(+t||0);if(!Number.isFinite(ms)||ms<0)r
   if(d<7)return d+'d ago';return new Date(+t).toLocaleDateString()}
 const keyLabel=s=>String(s||'').replace(/CommandOrControl/g,'Ctrl').replace(/\+/g,' + ').toUpperCase();
 const msg=e=>e instanceof Error?e.message:String(e);
+// Never paint an error toast into a saved clip; while recording, the main process
+// already suppresses notices and the error is still written to the renderer console.
+function errorToast(title,message){if(!state?.recording&&!state?.settings?.gameMode)showToast(title,message)}
+window.addEventListener('error',ev=>{try{console.error('Renderer error:',ev.error||ev.message);errorToast('Wicked Clips error',msg(ev.error||ev.message||'Unexpected error').slice(0,180))}catch{}});
+window.addEventListener('unhandledrejection',ev=>{try{console.error('Renderer rejection:',ev.reason);errorToast('Wicked Clips error',msg(ev.reason||'Unexpected error').slice(0,180))}catch{}});
 const icon=id=>`<svg class="ico"><use href="#i-${id}"/></svg>`;
 const isStill=c=>c?.kind==='still';
 const kindLabel=c=>isStill(c)?'Screenshot PNG':c?.kind==='discord'?'Discord MP4':c?.kind==='vertical'?'Vertical MP4':c?.kind==='gif'?'Animated GIF':'Original';
@@ -72,7 +77,7 @@ async function applyPreset(name){const preset=state?.presets?.[name];if(!preset)
 // the exact FFmpeg/encoder pipeline used for real Discord exports.
 async function openDiagnostics(){try{await refreshDiagnostics()}catch(e){$('diagList').innerHTML='<p class="hint">Diagnostics unavailable: '+msg(e)+'</p>'}}
 async function refreshDiagnostics(){const d=await window.wicked.diagnostics();
-  const rows=[['App',d.app],['Electron / Chromium',`${d.electron} / ${d.chrome}`],['OS',d.os],['FFmpeg',d.ffmpeg],['Export encoder',d.encoder],['Capture audio backend',d.audioBackend+(d.nativeAudio?' (native helper)':' (browser)')],['Capture encoder',d.captureHealth?.encoder||'—'],['Live capture',d.captureHealth?.active?`${d.captureHealth.fps||'?'} FPS · ${d.captureHealth.kbps??'?'} kbps`:'standby'],['Auto-restarts',`${d.restartCount}${d.lastCrashReason?' · last: '+d.lastCrashReason:''}`],['Bookmarks this session',d.bookmarks],['Clips in library',d.clips],['Retention',d.maxClips?`Keep newest ${d.maxClips}`:'Unlimited'],['Memory',d.memoryMB!=null?d.memoryMB+' MB':'—'],['Disk free',d.diskFreeMB!=null?d.diskFreeMB+' MB':'—'],['Output folder',d.output],['User data',d.userData],['Build',d.packaged?'Installed':'Development']];
+  const rows=[['App',d.app],['Electron / Chromium',`${d.electron} / ${d.chrome}`],['OS',d.os],['FFmpeg',d.ffmpeg],['Export encoder',d.encoder],['Capture audio backend',d.audioBackend+(d.nativeAudio?' (native helper)':' (browser)')],['Capture encoder',d.captureHealth?.encoder||'—'],['Live capture',d.captureHealth?.active?`${d.captureHealth.fps||'?'} FPS · ${d.captureHealth.kbps??'?'} kbps`:'standby'],['Auto-restarts',`${d.restartCount}${d.lastCrashReason?' · last: '+d.lastCrashReason:''}`],['Last save error',d.lastSaveError||'-'],['Bookmarks this session',d.bookmarks],['Clips in library',d.clips],['Retention',d.maxClips?`Keep newest ${d.maxClips}`:'Unlimited'],['Memory',d.memoryMB!=null?d.memoryMB+' MB':'—'],['Disk free',d.diskFreeMB!=null?d.diskFreeMB+' MB':'—'],['Output folder',d.output],['User data',d.userData],['Build',d.packaged?'Installed':'Development']];
   $('diagList').replaceChildren();for(const [k,v] of rows){const row=document.createElement('div');row.className='diag-row';const key=document.createElement('span');key.textContent=k;const val=document.createElement('b');val.textContent=String(v??'—');row.append(key,val);$('diagList').appendChild(row)}
 }
 async function runDiagTest(){const btn=$('runDiagTest'),box=$('diagResult');btn.disabled=true;box.classList.remove('hidden','bad','good');box.textContent='Running export test…';

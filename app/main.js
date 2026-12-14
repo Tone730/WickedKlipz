@@ -5,6 +5,12 @@ const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotk
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 app.setAppUserModelId('com.wickeddevelopment.clips');
+// Last-resort guards: log unexpected errors and keep the app alive instead of crashing.
+// The capture worker has its own render-process-gone recovery; this catches everything else.
+let _fatalNotified=0;
+function reportFatal(kind,e){try{console.error('Wicked Clips '+kind+':',e);lastCrashReason=kind+': '+error(e);const now=Date.now();if(now-_fatalNotified>5000){_fatalNotified=now;notice('Wicked Clips recovered','An internal error was caught: '+error(e).slice(0,180))}}catch{}}
+process.on('uncaughtException',e=>reportFatal('uncaughtException',e));
+process.on('unhandledRejection',e=>reportFatal('unhandledRejection',e));
 // The capture worker is an intentionally hidden renderer: Windows sees it as occluded
 // even while it is recording. These switches keep that ONE renderer alive and on time;
 // they are not a general "run everything fast" hack. Interactive UI windows are closed
@@ -53,6 +59,7 @@ let screenshotWin=null,screenshotFrame=null,screenshotBusy=false,screenshotCommi
 // preset click or Save Replay from the tray is delivered to a document with no listener.
 const pendingCaptureCommands=[];
 let recording=false,engine=null,liveSource='',audioActive=false,processing=false,queue=Promise.resolve(),hotkeyStatuses={},savedLocks=new Set(),saveTasks=0;
+let lastSaveError='',dashboardRestarts=[];
 // Game Mode restores what the user asked for, not what the encoder last reported. `recording`
 // is telemetry that flips only once MediaRecorder is ready, so snapshotting it could miss an
 // in-flight start and let the rolling buffer keep running through a game.
@@ -65,7 +72,7 @@ let backend='default-loopback';
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
 // Fire-and-forget command to the hidden capture worker (used for the save chime).
 function captureCommand(payload){if(captureWin&&!captureWin.isDestroyed()&&!captureWin.webContents.isDestroyed())try{captureWin.webContents.send('capture-command',payload)}catch{}}
-function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath())),captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,presets:QUALITY_PRESETS}}
+function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:!!(ffmpegPath()&&fs.existsSync(ffmpegPath())),captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,lastSaveError,presets:QUALITY_PRESETS}}
 function update(){send('state',state());rebuildTray();if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${gameModeActive()?'GAME MODE • paused':`${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`}`)}
 // Game Mode is a deliberate, one-click "get out of my game" state: it stops the rolling
 // buffer, silences every toast/notification, releases global hotkeys (so game keys are
@@ -106,6 +113,7 @@ function notice(title,body='',onScreen=true){
 }
 function makeWindow(){
   win=new BrowserWindow({width:1480,height:920,minWidth:1050,minHeight:710,show:false,frame:false,backgroundColor:'#0c0b10',icon:icon(),title:'Wicked Clips',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false}});
+  const w=win;
   win.loadFile('index.html');win.once('ready-to-show',()=>{if(!process.argv.includes('--hidden'))win.show()});
   // Destroying the heavy dashboard on close/hide releases video decoders and renderer
   // memory. Capture runs in its own hidden renderer and continues in the Windows tray.
@@ -113,6 +121,18 @@ function makeWindow(){
   const discard=()=>{const old=win;if(old&&old===win&&!old.isDestroyed()){win=null;old.destroy()}};
   win.on('close',e=>{if(!shouldQuit){e.preventDefault();discard()}});
   win.webContents.on('did-finish-load',()=>{update();send('library',listClips())});
+  // A renderer crash used to leave the tray running with no way back to the dashboard.
+  // Rebuild it once per genuine process death, rate-limited like the capture worker.
+  win.webContents.on('render-process-gone',(_e,details)=>{
+    if(shouldQuit||win!==w)return;
+    const now=Date.now();dashboardRestarts=dashboardRestarts.filter(t=>now-t<300000);
+    if(dashboardRestarts.length>=3){lastCrashReason='dashboard renderer-gone: '+details.reason;notice('Dashboard unavailable','Reopen Wicked Clips from the tray after a display error.');return}
+    dashboardRestarts.push(now);lastCrashReason='dashboard renderer-gone: '+details.reason;
+    console.error('Dashboard renderer gone:',details);
+    const old=win;win=null;try{old.destroy()}catch{}
+    notice('Wicked Clips recovered','The dashboard reloaded after a display error.');
+    setTimeout(()=>{try{if(!shouldQuit&&!win)makeWindow()}catch(e){console.error('Dashboard reload failed:',e)}},400);
+  });
 }
 // Rate-limit automatic recovery so a genuinely broken build cannot spin in a
 // crash/restart loop that floods notifications and burns CPU during a session.
@@ -227,7 +247,7 @@ async function openScreenshot(){
       if(input.type==='keyDown'&&input.key==='Escape'&&screenshotWin===current)closeScreenshot();
     });
     current.webContents.on('did-fail-load',(_e,code,description)=>{if(screenshotWin===current){notice('Screenshot failed',description||`Loader error ${code}`);closeScreenshot()}});
-    current.webContents.on('render-process-gone',()=>{if(screenshotWin===current){notice('Screenshot failed','The selector window closed unexpectedly.');closeScreenshot()}});
+    current.webContents.on('render-process-gone',(_e,details)=>{if(screenshotWin===current){console.error('Screenshot window gone:',details);notice('Screenshot failed','The selector window closed unexpectedly.');closeScreenshot()}});
   }catch(e){
     if(current&&!current.isDestroyed())try{current.destroy()}catch{}
     closeScreenshot();
@@ -600,7 +620,11 @@ async function saveReplay(){
   // Freeze the replay window at request time. The job may wait behind another save; using
   // its execution time would pull in later segments and misattribute bookmarks.
   const requestedAt=Date.now();
-  const segments=selectSegments(listSegments(ctx.dir),settings.duration,requestedAt,true);if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
+  // excludeLatest=true while recording to avoid a segment FFmpeg is still writing.
+  // If that leaves nothing (very short buffer), fall back to including the latest segment.
+  let segments=selectSegments(listSegments(ctx.dir),settings.duration,requestedAt,recording);
+  if(!segments.length)segments=selectSegments(listSegments(ctx.dir),settings.duration,requestedAt,false);
+  if(!segments.length)throw Error('Replay is warming up. Record for 4–6 seconds, then try again.');
   const wanted=settings.duration;saveTasks++;update();notice('Replay captured',`Saving up to ${fmt(wanted)} in the background…`,false);
   const ext=ctx.container==='webm'?'webm':'mkv',muxer=ctx.container==='webm'?'webm':'matroska';
   // Hold the session before queueing. If the hold is only taken inside the job, a
@@ -608,7 +632,11 @@ async function saveReplay(){
   // while the queued save is still waiting its turn.
   holdSaveDir(ctx.dir);
   const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Wicked_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
-    try{paths=selectSegments(listSegments(ctx.dir),wanted,requestedAt,!!engine).map(x=>x.path);if(!paths.length)throw Error('No complete replay segments yet. Try saving again in a few seconds.');for(const p of paths)savedLocks.add(p);fs.writeFileSync(manifest,concatListContent(paths),'utf8');
+    try{
+      // Prefer completed segments; fall back only when no completed segment exists.
+      let picked=selectSegments(listSegments(ctx.dir),wanted,requestedAt,recording);
+      if(!picked.length)picked=selectSegments(listSegments(ctx.dir),wanted,requestedAt,false);
+      paths=picked.map(x=>x.path);if(!paths.length)throw Error('No complete replay segments yet. Try saving again in a few seconds.');for(const p of paths)savedLocks.add(p);fs.writeFileSync(manifest,concatListContent(paths),'utf8');
       // Fast stream copy. A few seconds of segment-boundary tolerance may remain; never re-encode gameplay while capturing.
       await ffmpeg(['-y','-f','concat','-safe','0','-i',manifest,'-map','0:v:0','-map','0:a?','-c','copy','-f',muxer,out]);
       if(!fs.existsSync(out)||fs.statSync(out).size<1500)throw Error('Replay result is empty');
@@ -625,8 +653,9 @@ async function saveReplay(){
       bookmarks=bookmarks.filter(t=>now-t<6*60000).slice(-120);
       const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:requestedAt,duration:seconds,kind:'original',markers});
       notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);
+      lastSaveError='';
       if(settings.soundAlerts)captureCommand({action:'chime'});return item;
-    }catch(e){try{fs.unlinkSync(out)}catch{};notice('Replay save failed',error(e).slice(0,180));throw e}
+    }catch(e){try{fs.unlinkSync(out)}catch{};lastSaveError=error(e).slice(0,300);notice('Replay save failed',error(e).slice(0,180));throw e}
     finally{try{fs.unlinkSync(manifest)}catch{}for(const p of paths)savedLocks.delete(p);releaseSaveDir(ctx.dir);saveTasks--;update();enforceRetention().catch(()=>{})}};
   // Do not block hotkey events or gameplay while another save is finishing.
   const next=queue.then(job);queue=next.catch(()=>{});return {queued:true,segments:segments.length,requestedDuration:wanted}
@@ -824,7 +853,7 @@ function ffmpegVersion(){try{const out=require('node:child_process').execFileSyn
 function diagnostics(){const m=metrics();return {
   app:'Wicked Clips 1.0.0',electron:process.versions.electron,chrome:process.versions.chrome,node:process.versions.node,
   os:`${os.type()} ${os.release()} (${os.arch()})`,ffmpeg:ffmpegVersion(),encoder:exportEncoder,
-  audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,
+  audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,lastSaveError,
   userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,
   packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length
 }}

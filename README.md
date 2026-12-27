@@ -13,19 +13,20 @@ Wicked Clips is a Windows desktop replay recorder and screenshot tool (Electron)
 - **Exports**: Discord MP4, GIF, and 9:16 vertical exports with optional frame-accurate trim.
 - **Screenshots**: frozen-frame region/full/window capture with annotation and local OCR.
 - **Diagnostics**: live capture health, encoder/backend info, export test, and copyable report.
+- **Low-resource mode** (Settings, off by default): lower capture bitrate, larger chunks, slower background checks and lighter exports for gaming on modest PCs.
 
 ## Safety / product constraints
 
 - Auto-update is **off**. The in-app update check is disabled until a real signed release channel is intentionally configured.
 - No code signing is configured until an EV certificate is purchased.
-- ASAR integrity is enabled in packaged builds. Installed builds must be updated with the full NSIS installer (no hot-swap patching of installed app.asar).
+- Packaged builds use ASAR. Installed builds must be updated with the full NSIS installer (no hot-swap patching of installed app.asar).
 - Full-desktop captures must stay clean: no app UI/overlay/error toast should be baked into saved clips.
 
 ## Requirements
 
 - Windows (primary target)
 - Node.js/npm
-- The app bundles/uses FFmpeg from `bin/` and packaged resources.
+- The app bundles/uses FFmpeg from `bin/` and packaged resources. `bin/ffmpeg.exe` and `bin/WickedAudio.exe` are not in this repo; both must be present before `npm run dist` (run `WC_REQUIRE_BIN=1 npm run verify` to hard-check).
 
 ## Commands
 

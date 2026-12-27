@@ -67,14 +67,17 @@ function renderStrokes(){
 }
 // Composite the frozen crop and any annotations into a PNG. Strokes are stored in
 // selection-local coordinates and scaled into the exact source-pixel crop on export.
-function buildPngDataUrl(){
+function buildPngDataUrl(maxWidth=0){
   if(!pending||pending.source==='window')return null;
   const r=pending.rect,box=pending.box,out=document.createElement('canvas');
-  out.width=r.width;out.height=r.height;
-  const c=out.getContext('2d');c.drawImage(image,r.x,r.y,r.width,r.height,0,0,r.width,r.height);
+  // Review thumbnails render at a few hundred px; encoding a full 4K PNG data URL
+  // on every selection change was the selector's biggest CPU/memory spike.
+  const scale=maxWidth&&r.width>maxWidth?maxWidth/r.width:1;
+  out.width=Math.max(1,Math.round(r.width*scale));out.height=Math.max(1,Math.round(r.height*scale));
+  const c=out.getContext('2d');c.drawImage(image,r.x,r.y,r.width,r.height,0,0,out.width,out.height);
   if(strokes.length){
-    const layer=document.createElement('canvas');layer.width=r.width;layer.height=r.height;
-    const lc=layer.getContext('2d'),kx=r.width/Math.max(1,box.width),ky=r.height/Math.max(1,box.height);
+    const layer=document.createElement('canvas');layer.width=out.width;layer.height=out.height;
+    const lc=layer.getContext('2d'),kx=out.width/Math.max(1,box.width),ky=out.height/Math.max(1,box.height);
     lc.lineCap='round';lc.lineJoin='round';
     for(const s of strokes){
       if(!s.points.length)continue;
@@ -100,7 +103,7 @@ function syncPending(){
   pending.box={...selection};pending.rect=toSourceRect(selection);
   pending.width=pending.rect.width;pending.height=pending.rect.height;
   $('reviewDims').textContent=`${pending.width} × ${pending.height}`;
-  $('reviewThumb').src=buildPngDataUrl();
+  $('reviewThumb').src=buildPngDataUrl(480);
 }
 function enterReview(source,extra){
   pending={source,...extra};strokes=[];
@@ -110,7 +113,7 @@ function enterReview(source,extra){
   const isWindow=source==='window';
   $('annotTools').classList.toggle('hidden',isWindow);$('toolSep').classList.toggle('hidden',isWindow);
   setTool('move');
-  $('reviewThumb').src=isWindow?pending.dataUrl:buildPngDataUrl();
+  $('reviewThumb').src=isWindow?pending.dataUrl:buildPngDataUrl(480);
   if(isWindow)applySelection(null);else applySelection(pending.box);
 }
 function reSelect(){
@@ -189,7 +192,7 @@ async function commit(copy,save){
   try{
     let result;
     if(pending.source==='window')result=await window.wicked.commitScreenshotWindow(pending.windowId,copy,save);
-    else result=await window.wicked.commitScreenshot(pending.rect,buildPngDataUrl(),copy,save);
+    else result=await window.wicked.commitScreenshot(pending.rect,strokes.length?buildPngDataUrl():null,copy,save);
     // Reply arrived, so it is safe to destroy the sender without losing the result.
     window.wicked.cancelScreenshot();
     return result;

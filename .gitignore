@@ -5,4 +5,5 @@ _backups/
 _installer_payload/
 _original/
 bin/*.exe
+app/native/WickedAudio/publish/
 *.log

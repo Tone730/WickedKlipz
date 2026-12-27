@@ -459,7 +459,7 @@ async function sweepOrphanBufferDirs(){
 async function recordStart(container='webm'){
   if(engine)throw Error('Replay is already starting or active.');verifyFFmpeg();
   const useNative=nativeAudioAvailable()&&['system','both'].includes(settings.audioMode);
-  if(!useNative&&settings.audioDeviceId!=='default'&&['system','both'].includes(settings.audioMode))throw Error('Selected output needs WickedAudio.exe. Build the Windows native audio helper first or choose Windows default.');
+  if(!useNative&&settings.audioDeviceId!=='default'&&['system','both'].includes(settings.audioMode))notice('Using Windows default output','The per-device audio helper is not in this build, so game sound comes from the Windows default output instead of the selected device.');
   const dir=path.join(recordDir(),`session_${Date.now()}`);fs.mkdirSync(dir,{recursive:true});
   backend=useNative?'wasapi-device':'electron-default';
   const inputFormat=container==='mp4'?'mp4':container==='matroska'?'matroska':'webm';
@@ -950,7 +950,7 @@ app.on('before-quit',()=>{shouldQuit=true;releaseOcrWorker().catch(()=>{});if(en
 // shouldQuit first, so an explicit quit still proceeds normally.
 app.on('window-all-closed',e=>{if(!shouldQuit)e.preventDefault()});
 function outputDevices(){return new Promise(resolve=>{
-  if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture needs the WickedAudio helper included in a Windows build.'});return}
+  if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture is unavailable in this build; Windows default output still records.'});return}
   const proc=registerChild(spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']}));let data='',err='';const timeout=setTimeout(()=>{proc.kill();resolve({available:false,devices:[],note:'Audio device lookup timed out.'})},5000);
   proc.stdout.on('data',b=>{data=(data+b.toString()).slice(0,100000)});proc.stderr.on('data',b=>{err=(err+b.toString()).slice(-500)});
   proc.on('error',e=>{clearTimeout(timeout);resolve({available:false,devices:[],note:error(e)})});proc.on('close',code=>{clearTimeout(timeout);try{const parsed=JSON.parse(data);if(code!==0||!Array.isArray(parsed.devices))throw Error(err||'Invalid audio device response');resolve({available:true,devices:[{id:'default',name:'Follow Windows default playback output',default:true},...parsed.devices],note:'WASAPI loopback captures playback from the selected output device.'})}catch(e){resolve({available:false,devices:[],note:error(e)})}})
@@ -997,7 +997,7 @@ ipcMain.handle('bookmark',()=>{addBookmark();return bookmarks.length});
 ipcMain.handle('bookmark-clip',(_e,id,seconds)=>addClipMarker(id,seconds));
 ipcMain.handle('state',()=>state());ipcMain.handle('sources',()=>sources());
 ipcMain.handle('audio-devices',()=>outputDevices());
-ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mode))return 'browser';if(id!=='default'&&!nativeAudioAvailable())throw Error('Selected audio output requires the bundled Windows WickedAudio helper.');return nativeAudioAvailable()?'native':'browser'});
+ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mode))return 'browser';return nativeAudioAvailable()?'native':'browser'});
 ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Wicked Clips capture',String(details).slice(0,280))});
 
 ipcMain.handle('capture-reconfigure',(_ev,patch)=>captureRequest('reconfigure',{patch:patch||{}}));

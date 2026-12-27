@@ -28,7 +28,7 @@ Wicked Clips is a Windows desktop replay recorder and screenshot tool (Electron)
 
 - Windows (primary target)
 - Node.js/npm
-- The app bundles/uses FFmpeg from `bin/` and packaged resources. `bin/ffmpeg.exe` and `bin/WickedAudio.exe` are not in this repo; both must be present before `npm run dist` (run `WC_REQUIRE_BIN=1 npm run verify` to hard-check).
+- The app bundles/uses FFmpeg from `bin/` and packaged resources. Neither binary is committed: CI stages `bin/ffmpeg.exe` from `ffmpeg-static` and builds `bin/WickedAudio.exe` from the clean-room source in `native/WickedAudio/` (`npm run build:audio` on Windows). Nobody uploads a binary by hand. Before a local `npm run dist`, stage FFmpeg the same way, run `npm run build:audio`, then `WC_REQUIRE_BIN=1 npm run verify` to hard-check both.
 
 ## Commands
 

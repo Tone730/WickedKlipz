@@ -16,12 +16,13 @@ version of the recovered 0.8.3 ASAR. It is **not** a fork of 0.8.15.
 
 ## Native audio helper
 
-`bin/WickedAudio.exe` is the original `AeroAudio.exe` from the recovered build,
-reused byte-for-byte under the new name. No editable source for that helper was
-available in the working copy or in the 0.8.15 archive, so it has not been
-recompiled. Its command protocol (`devices`, `capture`) is exercised through the
-existing spawn path in `app/main.js`; changing it would require an upstream
-source drop or a clean-room replacement.
+The recovered build's audio helper had no editable source available, so as of
+v1.3.1 it is replaced by a clean-room implementation written from scratch
+against the public Windows Core Audio APIs: `native/WickedAudio/WickedAudio.cpp`,
+compiled in CI by `tools/build-audio.js` into `bin/WickedAudio.exe`. It speaks
+the same command protocol (`devices`, `capture <endpoint-id|default>` writing
+float32 48 kHz stereo PCM) through the existing spawn path in `app/main.js`.
+No recovered binary is shipped or uploaded by hand.
 
 ## Why 0.8.15 was not used as a rebase target
 

@@ -14,6 +14,7 @@ Wicked Clips is a Windows desktop replay recorder and screenshot tool (Electron)
 - **Screenshots**: frozen-frame region/full/window capture with annotation and local OCR.
 - **Diagnostics**: live capture health, encoder/backend info, export test, and copyable report.
 - **Low-resource mode** (Settings, off by default): lower capture bitrate, larger chunks, slower background checks and lighter exports for gaming on modest PCs.
+- **Library extras**: clips tagged with their game/window source (searchable), optional storage size cap, clip name prefix, cancel-export, mic cleanup toggle and bookmark-also-saves-clip toggle (all off by default). See `docs/FEATURE-RESEARCH.md` for the related-apps research behind these.
 
 ## Safety / product constraints
 

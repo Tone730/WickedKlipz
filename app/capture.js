@@ -48,13 +48,13 @@ async function start(){if(recorder||stream||stopping||starting)return;starting=t
     let audioTracks=[];
     if(captureMode==='native'){
       if(s.audioMode==='both'||s.audioMode==='mic'){
-        micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+        micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:!!s.micNoiseSuppression,noiseSuppression:!!s.micNoiseSuppression,autoGainControl:false}});
         audioTracks=micStream.getAudioTracks();
       }
     }else{
       audioTracks=(s.audioMode==='none'||s.audioMode==='mic')?[]:input.getAudioTracks();
       if(s.audioMode==='mic'||s.audioMode==='both'){
-        micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+        micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:!!s.micNoiseSuppression,noiseSuppression:!!s.micNoiseSuppression,autoGainControl:false}});
         if(s.audioMode==='both'&&audioTracks.length){const ctx=new AudioContext({latencyHint:'playback'});const dest=ctx.createMediaStreamDestination();ctx.createMediaStreamSource(input).connect(dest);ctx.createMediaStreamSource(micStream).connect(dest);audioTracks=dest.stream.getAudioTracks();streamAudioContext=ctx}
         else audioTracks=micStream.getAudioTracks();
       }

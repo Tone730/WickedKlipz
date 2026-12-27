@@ -396,6 +396,15 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('version visible in UI', /id="appVersion"/.test(indexSrc) && /version:app\.getVersion\(\)/.test(mainSrc));
   check('no innerHTML error injection', !/innerHTML='[^']*'\+msg\(e\)/.test(rendererSrc));
   check('video preview gets a source', /vid\.preload='metadata';vid\.src=url/.test(rendererSrc));
+  check('storage cap defaults OFF', u.DEFAULT_SETTINGS.storageCapGB === 0);
+  check('mic cleanup defaults OFF', u.DEFAULT_SETTINGS.micNoiseSuppression === false);
+  check('bookmark-saves defaults OFF', u.DEFAULT_SETTINGS.bookmarkSavesClip === false);
+  eq('prune by bytes oldest first', u.clipsToPruneBytes([{created:1,size:600},{created:2,size:600},{created:3,size:600}],1000).map(c=>c.created), [1,2]);
+  eq('prune by bytes off', u.clipsToPruneBytes([{created:1,size:999999}],0), []);
+  eq('prefix sanitized', u.sanitizeClipPrefix('My: Clips/'), 'My Clips');
+  check('cancel export wired', /ipcMain\.handle\('cancel-export'/.test(mainSrc) && /cancelExport:/.test(preloadSrc) && /id="cancelExportBtn"/.test(indexSrc));
+  check('source tagging wired', /source:\(liveSource/.test(mainSrc) && /c\.source/.test(rendererSrc));
+  check('feature research doc present', fs.existsSync(path.join(root,'docs','FEATURE-RESEARCH.md')));
 
   console.log('Unit tests        :', failed ? `FAIL ${failed}/${passed + failed}` : `OK ${passed}/${passed}`);
   if (failed) process.exitCode = 1;

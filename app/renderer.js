@@ -346,7 +346,28 @@ $('replayRange').addEventListener('input',e=>{const seconds=Number(e.target.valu
 $('replayRange').addEventListener('change',e=>duration(e.target.value));
 for(const id of SETTINGS_FIELD_IDS){const el=$(id);if(el){el.addEventListener('change',()=>{dirtySettings.add(id);paintSaveSettings()});el.addEventListener('input',()=>{dirtySettings.add(id);paintSaveSettings()})}}paintSaveSettings();$('saveSettings').onclick=saveSettings;$('chooseFolder').onclick=async()=>{try{const p=await window.wicked.chooseFolder();if(p){updateState(await window.wicked.settings({output:p}));showToast('Save folder changed',p)}}catch(e){showToast('Could not change save folder',msg(e))}};
 const openFolder=()=>window.wicked.openFolder().catch(e=>showToast('Could not open clip folder',msg(e)));
-$('openFolder').onclick=openFolder;$('exportBtn').onclick=()=>exportClip('mp4');$('exportGifBtn').onclick=()=>exportClip('gif');$('exportVerticalBtn').onclick=()=>exportClip('vertical');$('batchExportBtn').onclick=batchExport;const bt=$('batchTrashBtn');if(bt)bt.onclick=batchTrash;const bc=$('batchClearBtn');if(bc)bc.onclick=clearBatchSelection;$('selectAllClips').onchange=e=>{for(const c of visibleClips()){if(e.target.checked)batchSelected.add(c.id);else batchSelected.delete(c.id)}renderLibrary()};$('clipSearch').addEventListener('input',e=>{libraryQuery=e.target.value;renderLibrary()});$('clipSort').addEventListener('change',e=>{librarySort=e.target.value;renderLibrary()});const ct=$('clipType');if(ct)ct.addEventListener('change',e=>{libraryType=e.target.value||'all';renderLibrary()});$('trimEnable').onchange=paintTrim;$('trimStart').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('trimEnd').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('updateBtn').onclick=updateAction;$('updatePill').onclick=updateAction;const cub=$('checkUpdatesBtn');if(cub)cub.onclick=updateAction;const uba=$('updateBannerAction');if(uba)uba.onclick=updateAction;const ubl=$('updateBannerLater');if(ubl)ubl.onclick=()=>{try{localStorage.setItem('wicked-update-dismissed',String(updateSnapshot.version||''))}catch{}$('updateBanner').classList.add('hidden');showToast('Update postponed','It will be waiting in Settings → Updates whenever you are ready.')};window.wicked.on('update',paintUpdate);window.wicked.updateStatus().then(paintUpdate).catch(()=>{});$('joinDiscord').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>showToast('Could not open Discord',msg(e)));
+$('openFolder').onclick=openFolder;$('exportBtn').onclick=()=>exportClip('mp4');$('exportGifBtn').onclick=()=>exportClip('gif');$('exportVerticalBtn').onclick=()=>exportClip('vertical');$('batchExportBtn').onclick=batchExport;const bt=$('batchTrashBtn');if(bt)bt.onclick=batchTrash;const bc=$('batchClearBtn');if(bc)bc.onclick=clearBatchSelection;$('selectAllClips').onchange=e=>{for(const c of visibleClips()){if(e.target.checked)batchSelected.add(c.id);else batchSelected.delete(c.id)}renderLibrary()};$('clipSearch').addEventListener('input',e=>{libraryQuery=e.target.value;renderLibrary()});$('clipSort').addEventListener('change',e=>{librarySort=e.target.value;renderLibrary()});const ct=$('clipType');if(ct)ct.addEventListener('change',e=>{libraryType=e.target.value||'all';renderLibrary()});$('trimEnable').onchange=paintTrim;$('trimStart').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('trimEnd').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('updateBtn').onclick=updateAction;$('updatePill').onclick=updateAction;const cub=$('checkUpdatesBtn');if(cub)cub.onclick=updateAction;const uba=$('updateBannerAction');if(uba)uba.onclick=updateAction;const ubl=$('updateBannerLater');if(ubl)ubl.onclick=()=>{try{localStorage.setItem('wicked-update-dismissed',String(updateSnapshot.version||''))}catch{}$('updateBanner').classList.add('hidden');showToast('Update postponed','It will be waiting in Settings → Updates whenever you are ready.')};window.wicked.on('update',paintUpdate);window.wicked.updateStatus().then(paintUpdate).catch(()=>{});
+async function paintDownloads(force=false){
+  const line=$('downloadStatsLine'),box=$('downloadVersions'),btn=$('downloadRefresh');
+  if(!line||!box)return;
+  if(btn)btn.disabled=true;
+  try{
+    const r=await window.wicked.downloadStats(force);
+    if(!r?.ok){line.textContent=r?.error||'Download counts could not load.';box.replaceChildren();return}
+    const latest=r.latest?` · latest v${r.latest.version}: ${r.latest.downloads}`:'';
+    const when=r.fetchedAt?` · updated ${new Date(r.fetchedAt).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}${r.cached?' (cached)':''}`:'';
+    line.textContent=`${r.total} installer downloads across all versions${latest}${when}${r.staleError?' · refresh failed, showing last known counts':''}`;
+    box.replaceChildren(...(r.versions||[]).slice(0,8).map(v=>{
+      const row=document.createElement('div');row.className='download-row';
+      const name=document.createElement('span');name.textContent='v'+v.version+(v.prerelease?' (pre-release)':'');
+      const count=document.createElement('b');count.textContent=String(v.downloads);
+      row.append(name,count);return row;
+    }));
+  }catch(e){line.textContent='Download counts could not load: '+msg(e)}
+  finally{if(btn)btn.disabled=false}
+}
+const drb=$('downloadRefresh');if(drb)drb.onclick=()=>paintDownloads(true);
+paintDownloads().catch(()=>{});$('joinDiscord').onclick=()=>window.wicked.openUrl('https://discord.gg/YwNQdu5pyh').catch(e=>showToast('Could not open Discord',msg(e)));
 for(const b of $('qualityPresets').querySelectorAll('button'))b.onclick=()=>applyPreset(b.dataset.preset);
 $('copyDiagnostics').onclick=copyDiagnostics;$('runDiagTest').onclick=runDiagTest;
   const du=$('diagOpenUserData'); if(du) du.onclick=()=>window.wicked.openUserData().catch(e=>showToast('Could not open app data',msg(e)));

@@ -61,3 +61,8 @@
 .shot-menu button small{color:#a79aa2;font-size:10px;font-weight:600}
 .shot-menu button:hover:not(:disabled){background:#2b1219}
 .shot-menu button:disabled{opacity:.45;cursor:not-allowed}
+.download-stats{margin-top:14px;border-top:1px solid #ffffff14;padding-top:12px}
+.download-stats .section-head{display:flex;justify-content:space-between;align-items:center}
+#downloadVersions{display:flex;flex-direction:column;gap:4px;margin:8px 0}
+.download-row{display:flex;justify-content:space-between;font-size:11px;color:#c9bfc6;border:1px solid #30252b;border-radius:8px;padding:6px 10px;background:#171419}
+.download-row b{color:#fff}

@@ -695,13 +695,13 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const up = upd.createUpdater({ autoUpdaterImpl: mock, isPackaged: true, currentVersion: '1.3.0', onStatus: s2 => seen.push(s2.state) });
   check('updater click-only flags', mock.autoDownload === false && mock.autoInstallOnAppQuit === false && mock.allowDowngrade === false);
   check('updater download blocked before check', (await up.download()).state === 'idle' && !mock.calls.includes('download'));
-  check('updater install blocked before ready', up.install() === false);
+  check('updater install blocked before ready', (await up.install()) === false);
   const found = await up.check();
   check('updater available state', found.state === 'available' && found.version === '9.9.9' && found.currentVersion === '1.3.0');
   check('updater check does not download', !mock.calls.includes('download'));
   const ready = await up.download();
   check('updater download progress + ready', ready.state === 'ready' && ready.percent === 100 && seen.includes('downloading'));
-  check('updater install only when ready', up.install() === true);
+  check('updater install only when ready', (await up.install()) === true);
   await new Promise(r => setImmediate(r));
   check('updater quitAndInstall called', mock.calls.includes('install'));
 
@@ -717,11 +717,87 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('updater offline check surfaces error', errStatus.state === 'error' && /Could not reach/.test(errStatus.error));
 
   const upDev = upd.createUpdater({ isPackaged: false, currentVersion: '1.3.0' });
-  check('updater dev build honest state', upDev.status().state === 'dev' && (await upDev.check()).state === 'dev' && upDev.install() === false);
+  check('updater dev build honest state', upDev.status().state === 'dev' && (await upDev.check()).state === 'dev' && (await upDev.install()) === false);
   const upNoFeed = upd.createUpdater({ isPackaged: true, feedExists: false, currentVersion: '1.3.0' });
   check('updater unconfigured honest state', upNoFeed.status().state === 'unconfigured');
   check('updater auto-check toggle', up.setAutoCheck(false) === false && up.status().autoCheck === false && up.setAutoCheck(true) === true);
   up.setAutoCheck(false);
+  // Phase 10: always-latest. A version found/downloaded earlier goes stale
+  // when a newer release ships before the click; download/install re-check
+  // and skip intermediates so missing updates never chain one by one.
+  const feedUpdater = () => { const m = new EventEmitter(); m.calls = []; m.feedVersion = null; m.feedError = null; m.downloadedVersions = [];
+    m.checkForUpdates = async () => { m.calls.push('check'); m.emit('checking-for-update');
+      if (m.feedError) { m.emit('error', m.feedError); throw m.feedError; }
+      if (m.feedVersion) { m.emit('update-available', { version: m.feedVersion, releaseNotes: 'Notes ' + m.feedVersion }); return { isUpdateAvailable: true, updateInfo: { version: m.feedVersion } }; }
+      m.emit('update-not-available', {}); return { isUpdateAvailable: false, updateInfo: null }; };
+    m.downloadUpdate = async () => { m.calls.push('download'); m.downloadedVersions.push(m.feedVersion);
+      m.emit('download-progress', { percent: 50 }); m.emit('update-downloaded', { version: m.feedVersion }); };
+    m.quitAndInstall = () => m.calls.push('install');
+    return m; };
+  const messagesOf = list => list.filter(Boolean).join(' | ');
+
+  { // stale available -> download skips straight to latest
+    const m = feedUpdater(); m.feedVersion = '1.4.1'; const msgs = [];
+    const u = upd.createUpdater({ autoUpdaterImpl: m, isPackaged: true, currentVersion: '1.4.0', onStatus: s2 => msgs.push(s2.message) });
+    check('phase10 stale: 1.4.1 offered first', (await u.check()).version === '1.4.1');
+    m.feedVersion = '1.4.3'; // newer release ships before the click
+    const done = await u.download();
+    check('phase10 stale download lands latest only', done.state === 'ready' && done.version === '1.4.3'
+      && m.downloadedVersions.join() === '1.4.3' && /Newer update v1\.4\.3 found — getting the latest instead/.test(messagesOf(msgs)));
+  }
+  { // ready intermediate -> install redirects to latest download, never installs stale
+    const m = feedUpdater(); m.feedVersion = '1.4.1'; const msgs = [];
+    const u = upd.createUpdater({ autoUpdaterImpl: m, isPackaged: true, currentVersion: '1.4.0', onStatus: s2 => msgs.push(s2.message) });
+    await u.check(); await u.download();
+    check('phase10 ready intermediate staged', u.status().state === 'ready' && u.status().version === '1.4.1');
+    m.feedVersion = '1.4.3';
+    const installed = await u.install();
+    check('phase10 install skips intermediate to latest', installed === false && !m.calls.includes('install')
+      && u.status().state === 'ready' && u.status().version === '1.4.3'
+      && m.downloadedVersions.join() === '1.4.1,1.4.3' && /getting the latest instead/.test(messagesOf(msgs)));
+    const latestInstalled = await u.install();
+    await new Promise(r => setImmediate(r));
+    check('phase10 latest then installs', latestInstalled === true && m.calls.includes('install'));
+  }
+  { // offline re-check -> downloaded update still installs, honestly labelled
+    const m = feedUpdater(); m.feedVersion = '1.4.1'; const msgs = [];
+    const u = upd.createUpdater({ autoUpdaterImpl: m, isPackaged: true, currentVersion: '1.4.0', onStatus: s2 => msgs.push(s2.message) });
+    await u.check(); await u.download();
+    m.feedError = new Error('getaddrinfo ENOTFOUND github.com');
+    const installed = await u.install();
+    await new Promise(r => setImmediate(r));
+    check('phase10 offline install uses downloaded', installed === true && m.calls.includes('install')
+      && /Could not check for a newer update \(you may be offline\) — installing the downloaded v1\.4\.1/.test(messagesOf(msgs)));
+  }
+  { // equal version -> plain install, no extra download
+    const m = feedUpdater(); m.feedVersion = '1.4.3';
+    const u = upd.createUpdater({ autoUpdaterImpl: m, isPackaged: true, currentVersion: '1.4.0' });
+    await u.check(); await u.download();
+    const downloadsBefore = m.downloadedVersions.length;
+    const installed = await u.install();
+    await new Promise(r => setImmediate(r));
+    check('phase10 equal version installs without re-download', installed === true && m.calls.includes('install')
+      && m.downloadedVersions.length === downloadsBefore && u.status().version === '1.4.3');
+  }
+  { // check from ready: newer supersedes as available (no auto-download), equal keeps ready
+    const m = feedUpdater(); m.feedVersion = '1.4.1';
+    const u = upd.createUpdater({ autoUpdaterImpl: m, isPackaged: true, currentVersion: '1.4.0' });
+    await u.check(); await u.download();
+    check('phase10 check from ready equal keeps ready', (await u.check()).state === 'ready' && u.status().version === '1.4.1');
+    m.feedVersion = '1.4.3';
+    const after = await u.check();
+    check('phase10 check from ready supersedes without downloading', after.state === 'available' && after.version === '1.4.3'
+      && m.downloadedVersions.join() === '1.4.1' && /getting the latest instead/.test(after.message || ''));
+  }
+  { // download re-check offline -> nothing fetched, stays available with plain reason
+    const m = feedUpdater(); m.feedVersion = '1.4.1';
+    const u = upd.createUpdater({ autoUpdaterImpl: m, isPackaged: true, currentVersion: '1.4.0' });
+    await u.check();
+    m.feedError = new Error('getaddrinfo ENOTFOUND github.com');
+    const after = await u.download();
+    check('phase10 offline download fetches nothing stale', after.state === 'available' && after.version === '1.4.1'
+      && m.downloadedVersions.length === 0 && /nothing was downloaded yet/.test(after.message || ''));
+  }
   check('updater banner + settings wired', /id="updateBannerAction"/.test(indexSrc) && /updateBannerLater/.test(rendererSrc)
     && /wicked-update-dismissed/.test(rendererSrc) && /downloadUpdate\(\)/.test(rendererSrc)
     && /autoUpdateCheck:\$\('autoUpdateCheck'\)\.checked/.test(rendererSrc));

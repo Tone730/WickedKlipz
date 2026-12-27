@@ -1224,7 +1224,7 @@ function startUpdates(){
       const options={type:'info',title:'Wicked Clips update ready',message:`Wicked Clips ${status.version} is ready to install.`,detail:(status.notes||'Restart to finish updating. Your clips, settings and hotkeys are kept.').slice(0,1400),buttons:['Restart & install','Later'],defaultId:0,cancelId:1,noLink:true};
       try{
         const answer=win&&!win.isDestroyed()?await dialog.showMessageBox(win,options):await dialog.showMessageBox(options);
-        if(answer.response===0&&updater)updater.install();
+        if(answer.response===0&&updater)updater.install().catch(e=>console.warn('Update install failed:',error(e)));
       }catch(e){console.warn('Update prompt failed:',error(e))}
     }
   });

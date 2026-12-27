@@ -914,10 +914,15 @@ ipcMain.on('capture-reconfigure-done',(event,response)=>{
   if(response.ok){if(!req.returnValue)update();req.resolve(req.returnValue?response.value:state())}
   else req.reject(Error(response.error||'Capture settings could not be applied'));
 });
-let updater=null;
+let updater=null,lastUpdateNotified='';
 function startUpdates(){
   updater=createUpdater({
+    autoCheck:settings.autoUpdateCheck!==false,
     onStatus:status=>send('update',status),
+    onAvailable:status=>{
+      if(status.version&&status.version!==lastUpdateNotified){lastUpdateNotified=status.version;
+        notice('Update available',`Wicked Clips v${status.version} is ready — click Update now in the app to download it. Nothing installs until you click.`,true)}
+    },
     onReady:async status=>{
       const options={type:'info',title:'Wicked Clips update ready',message:`Wicked Clips ${status.version} is ready to install.`,detail:(status.notes||'Restart to finish updating. Your clips, settings and hotkeys are kept.').slice(0,1400),buttons:['Restart & install','Later'],defaultId:0,cancelId:1,noLink:true};
       try{
@@ -959,7 +964,7 @@ function diagnostics(){const m=metrics();return {
   audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,lastSaveError,
   captureDesired,recording,gameMode:!!settings.gameMode,
   userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,storageCapGB:Number(settings.storageCapGB)||0,lowResource:!!settings.lowResource,
-  packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length,orphanSweepRemoved:[...orphanSweepRemoved],activeChildren:activeChildren.size
+  packaged:app.isPackaged,update:updater?updater.status():null,autoUpdateCheck:settings.autoUpdateCheck!==false,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length,orphanSweepRemoved:[...orphanSweepRemoved],activeChildren:activeChildren.size
 }}
 async function testExport(){
   if(processing)throw Error('Wait for the current export to finish before running a test.');
@@ -996,7 +1001,7 @@ ipcMain.handle('audio-backend',(_e,mode,id)=>{if(!['system','both'].includes(mod
 ipcMain.on('capture-warning',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)notice('Wicked Clips capture',String(details).slice(0,280))});
 
 ipcMain.handle('capture-reconfigure',(_ev,patch)=>captureRequest('reconfigure',{patch:patch||{}}));
-ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);const gameChanged='gameMode'in changes&&!!changes.gameMode!==gameModeActive();settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if(gameChanged)applyGameMode();else if(rebind)keys();else update();return state()});
+ipcMain.handle('settings',(_ev,patch)=>{const changes=patch||{};const captureKeys=['fps','quality','resolution','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const captureChanged=recording&&captureKeys.some(k=>k in changes&&String(changes[k]??'')!==String(settings[k]??''));if(captureChanged)throw Error('Stop recording before changing capture quality or the source.');const rebind=['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'].some(key=>key in changes&&changes[key]!==settings[key]);const gameChanged='gameMode'in changes&&!!changes.gameMode!==gameModeActive();settings=normalizeSettings(settings,changes);write(settingsFile(),settings);if(app.isPackaged)app.setLoginItemSettings({openAtLogin:settings.launchAtLogin,args:settings.launchAtLogin?['--hidden']:[]});if('autoUpdateCheck'in changes&&updater)updater.setAutoCheck(settings.autoUpdateCheck!==false);if(gameChanged)applyGameMode();else if(rebind)keys();else update();return state()});
 ipcMain.handle('record-start',(_e,container)=>recordStart(container||'webm'));ipcMain.on('record-chunk',(ev,data)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)recordChunk(data)});ipcMain.handle('record-ready',(_e,meta)=>recordReady(meta));ipcMain.handle('record-stop',()=>recordStop());ipcMain.handle('save',()=>saveReplay());
 ipcMain.handle('clips',()=>listClips());
 // Preview URLs are requested speculatively as the library re-renders. A clip can be
@@ -1098,7 +1103,8 @@ async function guardedShot(ev,fn,ms=30000){
 ipcMain.handle('screenshot-commit',async(ev,rect,renderedPng,copy,save)=>guardedShot(ev,()=>commitScreenshot(rect,renderedPng,copy!==false,save!==false),20000));
 ipcMain.handle('screenshot-commit-window',async(ev,id,copy,save)=>guardedShot(ev,()=>commitWindowShot(id,copy!==false,save!==false),20000));
 ipcMain.handle('screenshot-ocr',async(ev,file)=>guardedShot(ev,()=>ocrImage(file),30000));
-ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev'});
-ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev'});
+ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev',currentVersion:app.getVersion()});
+ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev',currentVersion:app.getVersion()});
+ipcMain.handle('update-download',()=>updater?updater.download():{state:app.isPackaged?'unconfigured':'dev',currentVersion:app.getVersion()});
 ipcMain.handle('update-install',()=>updater?updater.install():false);
 ipcMain.handle('open-url',async(_e,url)=>{let parsed;try{parsed=new URL(String(url||''))}catch{throw Error('Invalid link.')}if(parsed.protocol!=='https:'||!['discord.gg','discord.com','www.discord.com'].includes(parsed.hostname))throw Error('Only Discord invite links can be opened.');await shell.openExternal(parsed.href);return true});

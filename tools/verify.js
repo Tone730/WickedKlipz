@@ -98,12 +98,21 @@ const updaterSrc = fs.readFileSync(path.join(working, 'lib/updater.js'), 'utf8')
 const indexSrc = fs.readFileSync(path.join(working, 'index.html'), 'utf8');
 const overlayHtml = fs.readFileSync(path.join(working, 'overlay.html'), 'utf8');
 const pkgScripts = require('../package.json').scripts || {};
-const updaterOff = /AUTO_UPDATE_ENABLED\s*=\s*false/.test(updaterSrc) && /btn\.disabled=off/.test(rendererSrc) && /\$\('updateBtn'\)\.disabled/.test(rendererSrc);
+const builderYml = fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8');
+const updaterOn = !/AUTO_UPDATE_ENABLED/.test(updaterSrc)
+  && /autoDownload = false/.test(updaterSrc) && /autoInstallOnAppQuit = false/.test(updaterSrc)
+  && /provider: github/.test(builderYml) && /owner: Tone730/.test(builderYml) && /repo: WickedKlipz/.test(builderYml)
+  && /verifyUpdateCodeSignature: false/.test(builderYml)
+  && /id="updateBanner"/.test(indexSrc) && /id="checkUpdatesBtn"/.test(indexSrc) && /id="autoUpdateCheck"/.test(indexSrc)
+  && /downloadUpdate:/.test(fs.readFileSync(path.join(working, 'preload.js'), 'utf8'))
+  && /ipcMain\.handle\('update-download'/.test(mainSrc)
+  && fs.existsSync(path.join(root, 'docs', 'RELEASING.md'))
+  && fs.existsSync(path.join(root, 'docs', 'release-workflow.yml'));
 const retention = /maxClips:\s*50/.test(utilsSrc) && /function clipsToPrune/.test(utilsSrc) && /async function enforceRetention/.test(mainSrc) && /activeClipPaths/.test(mainSrc) && /batching/.test(mainSrc) && /id="settingsMaxClips"/.test(indexSrc) && /maxClips:Number\(\$\('settingsMaxClips'\)\.value\)/.test(rendererSrc);
 const nativePreset = /resolution:'native'/.test(utilsSrc) && /<small>Native · 60 FPS<\/small>/.test(indexSrc) && /<small>Native·60<\/small>/.test(overlayHtml) && !/1440p · 60 FPS/.test(indexSrc);
 const smokeTest = fs.existsSync(path.join(root, 'tools', 'smoke.js')) && /smoke/.test(pkgScripts.smoke || '');
 const discordOk = /YwNQdu5pyh/.test(rendererSrc) && /YwNQdu5pyh/.test(overlaySrc) && /id="joinDiscord"/.test(indexSrc) && /id="joinDiscordSide"/.test(overlayHtml);
-for (const [label, ok] of [['Updater off (dev)', updaterOff], ['Clip retention', retention], ['Native preset label', nativePreset], ['Runtime smoke test', smokeTest], ['Join Discord link', discordOk]]) {
+for (const [label, ok] of [['In-app updater (click-only)', updaterOn], ['Clip retention', retention], ['Native preset label', nativePreset], ['Runtime smoke test', smokeTest], ['Join Discord link', discordOk]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
 }
@@ -389,7 +398,9 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('root/app version match', rootPkg.version === appPkg.version);
   check('root lock version match', rootLock.version === rootPkg.version && rootLock.packages[''].version === rootPkg.version);
   check('app lock version match', appLock.version === appPkg.version && appLock.packages[''].version === appPkg.version);
-  check('auto-update still off', /AUTO_UPDATE_ENABLED\s*=\s*false/.test(fs.readFileSync(path.join(working, 'lib/updater.js'), 'utf8')));
+  check('auto-update check defaults ON (notify only)', u.DEFAULT_SETTINGS.autoUpdateCheck === true);
+  check('auto-update toggle string rejected', u.normalizeSettings(u.DEFAULT_SETTINGS, { autoUpdateCheck: 'false' }).autoUpdateCheck === true);
+  check('auto-update toggle off accepted', u.normalizeSettings(u.DEFAULT_SETTINGS, { autoUpdateCheck: false }).autoUpdateCheck === false);
   check('VP8 preferred over VP9 software', captureSrc.indexOf('vp8,opus') < captureSrc.indexOf('vp9,opus'));
   check('ffmpeg timeout guard present', /activeFfmpeg/.test(mainSrc) && /FFmpeg timed out/.test(mainSrc));
   check('low-resource toggle in UI', /id="lowResource"/.test(indexSrc) && /lowResource:\$\('lowResource'\)\.checked/.test(rendererSrc));
@@ -474,6 +485,58 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('settings dirty wired in renderer', /const dirtySettings=new Set\(\)/.test(rendererSrc)
     && /settingsFieldDirty\(id\)/.test(rendererSrc) && /dirtySettings\.clear\(\)/.test(rendererSrc)
     && /Unsaved changes/.test(rendererSrc) && /your edits are still here/.test(rendererSrc));
+
+
+  // Phase 4: in-app updater state machine against a mock electron-updater.
+  // No live release needed: feed events are simulated, click-only download /
+  // install and plain dev/error states are executed, not string-matched.
+  const upd = require('../app/lib/updater');
+  check('version compare newer', upd.isNewerVersion('1.3.0', '1.2.1') === true && upd.isNewerVersion('v1.3.0', '1.3.0') === false);
+  check('version compare older/prerelease', upd.isNewerVersion('1.2.9', '1.3.0') === false && upd.isNewerVersion('1.3.0-beta.1', '1.3.0') === false && upd.isNewerVersion('1.3.0', '1.3.0-beta.1') === true);
+  check('update feed is Tone730/WickedKlipz github', upd.UPDATE_FEED.provider === 'github' && upd.UPDATE_FEED.owner === 'Tone730' && upd.UPDATE_FEED.repo === 'WickedKlipz');
+  eq('updater 404 = no release yet', upd.friendlyUpdateError(new Error('404 Not Found')).state, 'empty');
+  check('updater offline error plain', /Could not reach/.test(upd.friendlyUpdateError(new Error('getaddrinfo ENOTFOUND github.com')).error));
+  check('updater checksum error plain', /checksum/.test(upd.friendlyUpdateError(new Error('sha512 checksum mismatch')).error));
+
+  const mockUpdater = () => { const m = new EventEmitter(); m.calls = [];
+    m.checkForUpdates = async () => { m.calls.push('check'); m.emit('checking-for-update'); m.emit('update-available', { version: '9.9.9', releaseNotes: 'Shiny' }); };
+    m.downloadUpdate = async () => { m.calls.push('download'); m.emit('download-progress', { percent: 42 }); m.emit('update-downloaded', { version: '9.9.9' }); };
+    m.quitAndInstall = () => m.calls.push('install');
+    return m; };
+  const mock = mockUpdater(); const seen = [];
+  const up = upd.createUpdater({ autoUpdaterImpl: mock, isPackaged: true, currentVersion: '1.3.0', onStatus: s2 => seen.push(s2.state) });
+  check('updater click-only flags', mock.autoDownload === false && mock.autoInstallOnAppQuit === false && mock.allowDowngrade === false);
+  check('updater download blocked before check', (await up.download()).state === 'idle' && !mock.calls.includes('download'));
+  check('updater install blocked before ready', up.install() === false);
+  const found = await up.check();
+  check('updater available state', found.state === 'available' && found.version === '9.9.9' && found.currentVersion === '1.3.0');
+  check('updater check does not download', !mock.calls.includes('download'));
+  const ready = await up.download();
+  check('updater download progress + ready', ready.state === 'ready' && ready.percent === 100 && seen.includes('downloading'));
+  check('updater install only when ready', up.install() === true);
+  await new Promise(r => setImmediate(r));
+  check('updater quitAndInstall called', mock.calls.includes('install'));
+
+  const mockCurrent = mockUpdater();
+  mockCurrent.checkForUpdates = async () => { mockCurrent.emit('update-not-available', { version: '1.3.0' }); };
+  const upCurrent = upd.createUpdater({ autoUpdaterImpl: mockCurrent, isPackaged: true, currentVersion: '1.3.0' });
+  check('updater up-to-date state', (await upCurrent.check()).state === 'current');
+
+  const mockErr = mockUpdater();
+  mockErr.checkForUpdates = async () => { throw new Error('getaddrinfo ENOTFOUND github.com'); };
+  const upErr = upd.createUpdater({ autoUpdaterImpl: mockErr, isPackaged: true, currentVersion: '1.3.0' });
+  const errStatus = await upErr.check();
+  check('updater offline check surfaces error', errStatus.state === 'error' && /Could not reach/.test(errStatus.error));
+
+  const upDev = upd.createUpdater({ isPackaged: false, currentVersion: '1.3.0' });
+  check('updater dev build honest state', upDev.status().state === 'dev' && (await upDev.check()).state === 'dev' && upDev.install() === false);
+  const upNoFeed = upd.createUpdater({ isPackaged: true, feedExists: false, currentVersion: '1.3.0' });
+  check('updater unconfigured honest state', upNoFeed.status().state === 'unconfigured');
+  check('updater auto-check toggle', up.setAutoCheck(false) === false && up.status().autoCheck === false && up.setAutoCheck(true) === true);
+  up.setAutoCheck(false);
+  check('updater banner + settings wired', /id="updateBannerAction"/.test(indexSrc) && /updateBannerLater/.test(rendererSrc)
+    && /wicked-update-dismissed/.test(rendererSrc) && /downloadUpdate\(\)/.test(rendererSrc)
+    && /autoUpdateCheck:\$\('autoUpdateCheck'\)\.checked/.test(rendererSrc));
 
   console.log('Unit tests        :', failed ? `FAIL ${failed}/${passed + failed}` : `OK ${passed}/${passed}`);
   if (failed) process.exitCode = 1;

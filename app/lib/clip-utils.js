@@ -6,7 +6,7 @@ const DEFAULT_SETTINGS=Object.freeze({
   // The Max Quality preset still switches to native/60 when the PC can afford it.
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
   shotMode:'region',shotDelay:0,shotCopy:true,storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
-  notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,autoStart:true,gameMode:false,lowResource:false,autoUpdateCheck:true,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
+  notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,autoStart:true,gameMode:false,lowResource:false,autoUpdateCheck:true,cloudUpload:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
 // applying a preset goes through the same coordinated restart path as a manual change.
@@ -30,7 +30,7 @@ function normalizeSettings(current,patch={}){
   // 0 = keep every clip (unlimited). Otherwise keep the newest N and prune the rest.
   if('maxClips'in patch&&Number.isFinite(asNumber(patch.maxClips)))out.maxClips=Math.min(1000,Math.max(0,Math.floor(asNumber(patch.maxClips))));
   for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
-  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
+  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck','cloudUpload'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
   if('shotMode'in patch&&['region','full','window'].includes(patch.shotMode))out.shotMode=patch.shotMode;
   if('shotDelay'in patch&&[0,3,5,10].includes(asNumber(patch.shotDelay)))out.shotDelay=asNumber(patch.shotDelay);
   if('audioMode'in patch&&['none','system','mic','both'].includes(patch.audioMode))out.audioMode=patch.audioMode;

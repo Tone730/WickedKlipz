@@ -1,11 +1,12 @@
 'use strict';
 const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard,ClipboardItem,nativeImage}=require('electron');
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
+const fs=require('node:fs'),https=require('node:https'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
 const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart}=require('./lib/reliability');
 const {sanitizeAudioDevices,planAudioRecovery,nativeAudioBitrate}=require('./lib/audio-helper');
+const {CATBOX_ENDPOINT,validateCloudUpload,parseCatboxResponse,multipartParts}=require('./lib/cloud');
 app.setAppUserModelId('com.wickeddevelopment.clips');
 // Last-resort guards: log unexpected errors and keep the app alive instead of crashing.
 // The capture worker has its own render-process-gone recovery; this catches everything else.
@@ -616,7 +617,7 @@ function sanitizeCatalog(raw){
 }
 function catalog(item){clips.unshift(item);write(catalogFile(),clips);send('library',listClips());return item}
 
-function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers,source})=>({id,name,size,created,duration,kind,markers:markers||[],source:source||''}))}
+function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers,source,cloudUrl})=>({id,name,size,created,duration,kind,markers:markers||[],source:source||'',cloudUrl:cloudUrl||''}))}
 function safeClip(id){const c=clips.find(x=>x.id===String(id));if(!c||!fs.existsSync(c.path))throw Error('Clip file is missing. Refresh your clip library.');return c}
 
 // Recently Deleted: trashing a saved clip moves its file into a hidden subfolder and keeps
@@ -798,7 +799,7 @@ async function saveReplay(){
       const markers=bookmarks.filter(t=>t>=clipStart&&t<=requestedAt+2000).map(t=>({seconds:+Math.max(0,Math.min(seconds,(t-clipStart)/1000)).toFixed(1),label:'Bookmark'}));
       bookmarks=bookmarks.filter(t=>now-t<6*60000).slice(-120);
       const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:requestedAt,duration:seconds,kind:'original',markers,source:(liveSource||settings.captureSourceName||'').slice(0,120)});
-      notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);
+      notice('Clip saved!',`${item.name} • ${fmt(seconds)} • ${human(st.size)} • Full quality — it is in Recent Clips now.`);
       lastSaveError='';
       if(settings.soundAlerts)captureCommand({action:'chime'});return item;
     }catch(e){try{fs.unlinkSync(out)}catch{};lastSaveError=error(e).slice(0,300);notice('Replay save failed',error(e).slice(0,180));throw e}
@@ -938,6 +939,67 @@ async function runBatch(ids,mb,format,accurate){
   enforceRetention().catch(()=>{});
   return {results,failed};
 }
+
+// Cloud sharing: explicit click only, toggle off by default, one upload at a
+// time, cancelable, no silent retries. Catbox is free with no account; the
+// link is public to anyone who has it and anonymous uploads cannot be
+// deleted later — the Settings label says so in plain words.
+let activeCloudUpload=null;
+function uploadToCatbox(filePath,name,size){
+  return new Promise((resolve,reject)=>{
+    const boundary='wicked-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+    const {head,tail}=multipartParts(boundary,name);
+    const url=new URL(CATBOX_ENDPOINT);
+    const req=https.request({hostname:url.hostname,path:url.pathname,method:'POST',headers:{
+      'Content-Type':'multipart/form-data; boundary='+boundary,
+      'Content-Length':head.length+size+tail.length,
+      'User-Agent':'WickedClips/1.4 (+https://github.com/Tone730/WickedKlipz)'
+    }},res=>{
+      let body='';res.setEncoding('utf8');
+      res.on('data',d=>{body=(body+d).slice(-2000)});
+      res.on('end',()=>{
+        activeCloudUpload=null;
+        const parsed=parseCatboxResponse(res.statusCode,body);
+        if(parsed.url)resolve(parsed.url);else reject(Error(parsed.error));
+      });
+    });
+    activeCloudUpload=req;
+    req.setTimeout(30*60*1000,()=>req.destroy(Error('Upload timed out after 30 minutes. Your clip is untouched — check your connection and try again.')));
+    req.on('error',e=>{activeCloudUpload=null;reject(Error('Cloud upload failed: '+error(e)+'. Your clip is untouched.'))});
+    req.write(head);
+    const stream=fs.createReadStream(filePath);
+    let sent=0,lastPct=-1;
+    stream.on('data',chunk=>{
+      sent+=chunk.length;
+      const pct=size?Math.min(99,Math.floor(sent/size*100)):0;
+      if(pct!==lastPct){lastPct=pct;sendProgress(pct,`Uploading to cloud… ${pct}%`)}
+      if(!req.write(chunk)){stream.pause();req.once('drain',()=>stream.resume())}
+    });
+    stream.on('error',e=>req.destroy(e));
+    stream.on('end',()=>req.end(tail));
+  });
+}
+async function runCloudUpload(id,format){
+  if(activeCloudUpload)throw Error('A cloud upload is already running. Cancel it or wait for it to finish.');
+  let clip=safeClip(id);
+  const early=validateCloudUpload({enabled:settings.cloudUpload,size:clip.size,name:clip.name});
+  if(early&&format!=='discord')throw Error(early);
+  if(!settings.cloudUpload)throw Error(validateCloudUpload({enabled:false}));
+  if(format==='discord'&&clip.kind!=='discord'&&clip.kind!=='still'){
+    sendProgress(0,'Compressing Discord version for upload…');
+    clip=await runExport(clip,settings.discordMB,null,{format:'mp4'});
+  }
+  const st=fs.statSync(clip.path);
+  const problem=validateCloudUpload({enabled:true,size:st.size,name:clip.name});
+  if(problem)throw Error(problem);
+  sendProgress(0,'Uploading to cloud… 0%');
+  const url=await uploadToCatbox(clip.path,clip.name,st.size);
+  clip.cloudUrl=url;
+  write(catalogFile(),clips);send('library',listClips());
+  sendProgress(100,'Cloud link ready');
+  notice('Cloud link ready',`${clip.name} uploaded — anyone with the link can view it.`);
+  return {url,id:clip.id,name:clip.name,size:st.size};
+}
 const captureRequests=new Map();let captureSequence=0;
 function captureRequest(action,payload={},options={}){
   if(!captureWin||captureWin.isDestroyed())return Promise.reject(Error('Capture worker is not available.'));
@@ -1042,6 +1104,8 @@ ipcMain.on('capture-ready',ev=>{
   for(const payload of queued)dispatchCapture(payload);
   update();
 });
+ipcMain.handle('cloud-upload',(_e,id,format)=>runCloudUpload(id,format==='discord'?'discord':'original'));
+ipcMain.handle('cloud-cancel',()=>{if(!activeCloudUpload)return false;activeCloudUpload.destroy(Error('Upload cancelled. Your clip is untouched.'));return true});
 ipcMain.handle('cancel-export',()=>{if(!processing)return false;let killed=0;for(const cmd of activeFfmpeg){try{cmd.kill();killed++}catch{}}if(killed)notice('Export cancelled','The export was stopped. Your original clip is untouched.',false);return killed>0});
 ipcMain.handle('diagnostics',()=>diagnostics());
 ipcMain.handle('test-export',()=>testExport());

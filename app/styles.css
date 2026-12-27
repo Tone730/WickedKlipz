@@ -54,3 +54,10 @@
 .update-pill{cursor:pointer;font:inherit}.update-pill:hover{border-color:#a33;color:#e8d9e0}.update-pill.has-update{border-color:#ed344b;color:#fff;background:linear-gradient(#ac142b,#630617);box-shadow:0 0 14px #f5183e66}.update-pill.has-update i{background:#fff}.update-pill:disabled{opacity:.75;cursor:default}.footer-update{border:1px solid #702832!important;border-radius:100px;padding:4px 10px!important}
 
 .share-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}.share-grid .btn{flex-direction:column;align-items:flex-start;gap:3px;padding:13px;text-align:left}.share-grid .btn small{font-size:9px;font-weight:600;opacity:.75}.share-status{font-size:11px;line-height:1.6;color:#c3aab2;margin:12px 0 0}
+.shot-menu-wrap{position:relative;display:inline-block}
+.shot-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:60;display:flex;flex-direction:column;min-width:248px;padding:7px;border:1px solid #54232c;border-radius:14px;background:#120a0ef8;box-shadow:0 22px 50px #000c}
+.shot-menu.hidden{display:none}
+.shot-menu button{display:flex;flex-direction:column;gap:2px;align-items:flex-start;border:0;border-radius:9px;background:transparent;color:#f4eef1;font-size:12px;font-weight:750;padding:9px 11px;cursor:pointer;text-align:left}
+.shot-menu button small{color:#a79aa2;font-size:10px;font-weight:600}
+.shot-menu button:hover:not(:disabled){background:#2b1219}
+.shot-menu button:disabled{opacity:.45;cursor:not-allowed}

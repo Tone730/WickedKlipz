@@ -314,7 +314,7 @@ async function openScreenshot(modeOverride){
     closeScreenshot();return;
   }
   screenshotBusy=true;
-  screenshotInitialMode=validShotMode(modeOverride,settings.shotMode);
+  screenshotInitialMode=modeOverride==='last'?'last':validShotMode(modeOverride,settings.shotMode);
   const generation=++screenshotGeneration;
   let current=null;
   try{
@@ -427,6 +427,7 @@ async function commitWindowShot(id,copy=true,save=true,opts={}){
 // Never starts or depends on the replay buffer (standby-safe).
 let quickShotBusy=false;
 async function quickScreenshot(mode){
+  if(mode==='last'){await openScreenshot('last');return {opened:true,mode:'last'}}
   const m=validShotMode(mode,'region');
   if(m!=='full'||settings.shotCursor){await openScreenshot(m);return {opened:true,mode:m}}
   if(quickShotBusy||screenshotBusy||(screenshotWin&&!screenshotWin.isDestroyed()))return {opened:false,blocked:true,mode:m};

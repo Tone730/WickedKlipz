@@ -24,14 +24,16 @@
     <section class="pane" id="pane-shots">
       <div class="section-head page-heading"><span>SCREENSHOTS</span><small>WORKS WITHOUT REPLAY RUNNING</small></div>
       <button id="shotFull" class="primary">◎ &nbsp; FULL SCREEN — SAVE NOW</button>
-      <div class="row-two"><button id="shotRegion" class="secondary shot-mode-btn">▭ &nbsp; REGION</button><button id="shotWindow" class="secondary shot-mode-btn">▦ &nbsp; WINDOW</button></div>
-      <p class="tiny-help">Full Screen saves and copies right away. Region and Window open the screenshot tool so you can draw, mark up and read text. This panel hides itself first, so it is never in the shot — and taking a screenshot never starts the replay buffer.</p>
+      <div class="row-two"><button id="shotRegion" class="secondary shot-mode-btn">▭ &nbsp; SNIP REGION</button><button id="shotFreeform" class="secondary shot-mode-btn">✂ &nbsp; FREEFORM SNIP</button></div>
+      <div class="row-two"><button id="shotWindow" class="secondary shot-mode-btn">▦ &nbsp; WINDOW</button><button id="shotLastRegion" class="secondary shot-mode-btn">↺ &nbsp; LAST REGION</button></div>
+      <p class="tiny-help">Full Screen saves and copies right away. Snip Region drags a rectangle cut-out, Freeform draws around exactly what you want, Window picks one window — all open the screenshot tool to move/resize, mark up and read text before you confirm. This panel hides itself first, so it is never in the shot — and taking a screenshot never starts the replay buffer.</p>
       <div class="config-card"><div class="section-head"><span>SCREENSHOT OPTIONS</span><small>SAVE INSTANTLY</small></div>
         <label class="field" for="shotDelaySide">CAPTURE DELAY</label><select id="shotDelaySide"><option value="0">Off — capture right away</option><option value="3">3 seconds</option><option value="5">5 seconds</option><option value="10">10 seconds</option></select>
         <div class="row-two fields"><div><label class="field" for="shotFormatSide">SAVE AS</label><select id="shotFormatSide"><option value="png">PNG — sharpest</option><option value="jpg">JPG — smaller file</option></select></div><div><label class="field" for="shotQualitySide">JPG QUALITY</label><select id="shotQualitySide"><option value="70">70 — smallest</option><option value="80">80</option><option value="90">90 — recommended</option><option value="95">95 — sharpest JPG</option></select></div></div>
         <label class="field" for="shotLabelSide">LABEL IN FILE NAME (OPTIONAL)</label><input id="shotLabelSide" maxlength="40" placeholder="e.g. clutch">
         <label class="checkline"><input id="shotCopySide" type="checkbox"> Also copy to clipboard when saved</label>
         <label class="checkline"><input id="shotCursorSide" type="checkbox"> Include mouse cursor in the shot</label>
+        <label class="checkline"><input id="shotMagnifierSide" type="checkbox"> Magnifier loupe while snipping (off by default)</label>
         <p class="tiny-help">Cursor is off by default. With it on, Full Screen opens the screenshot tool so the cursor can be drawn in exactly where it was.</p>
       </div>
       <div class="section-head"><span>RECENT SCREENSHOTS</span><small id="shotCount">0 SHOTS</small></div>

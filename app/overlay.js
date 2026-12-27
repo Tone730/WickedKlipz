@@ -47,6 +47,8 @@ function syncShotOptions(s){
     if(document.activeElement!==$(id))$(id).value=v;
   $('shotCopySide').checked=s.shotCopy!==false;
   $('shotCursorSide').checked=!!s.shotCursor;
+  $('shotMagnifierSide').checked=!!s.shotMagnifier;
+  $('shotLastRegion').disabled=!s.shotLastRegion;
 }
 async function refreshSources(){sources=await window.wicked.sources();const mode=$('sideMode').value||state?.settings.captureMode||'desktop';const list=sources.filter(x=>x.kind===(mode==='desktop'?'desktop':'game'));const select=$('sideSource'),previous=select.value;select.replaceChildren();if(!list.length){select.add(new Option(mode==='game'?'No game window detected':'No display detected',''));return}
   for(const item of list)select.add(new Option(item.name,item.id));const chosen=list.find(x=>x.id===previous)||list.find(x=>x.id===state?.settings.captureSourceId)||list.find(x=>x.name===state?.settings.captureSourceName)||list[0];select.value=chosen.id;
@@ -118,24 +120,27 @@ $('sideBookmark').onclick=async()=>{try{await window.wicked.bookmark();inform('B
 let shotBusy=false;
 async function takeShot(mode){
   if(shotBusy)return;shotBusy=true;
-  for(const id of ['shotFull','shotRegion','shotWindow'])$(id).disabled=true;
+  for(const id of ['shotFull','shotRegion','shotFreeform','shotWindow','shotLastRegion'])$(id).disabled=true;
   try{
     const r=await window.wicked.screenshotQuick(mode);
     if(r?.blocked)inform('Screenshot tool is already open.')
-    else if(r?.opened)inform(mode==='window'?'Pick a window in the screenshot tool.':mode==='full'?'Press Enter in the screenshot tool to save the full screen.':'Drag over the screen to pick your region.');
+    else if(r?.opened)inform(mode==='window'?'Pick a window in the screenshot tool.':mode==='full'?'Press Enter in the screenshot tool to save the full screen.':mode==='freeform'?'Draw around what you want to cut out, then let go.':mode==='last'?'Your last region is selected — Enter confirms, or drag a new one.':'Drag a rectangle to cut out exactly what you want.');
     else{inform('Screenshot saved'+(r?.copied?' and copied — paste it anywhere.':'.'));await refreshClips()}
   }catch(e){inform('Screenshot failed: '+msg(e))}
-  finally{shotBusy=false;for(const id of ['shotFull','shotRegion','shotWindow'])$(id).disabled=false}
+  finally{shotBusy=false;for(const id of ['shotFull','shotRegion','shotFreeform','shotWindow','shotLastRegion'])$(id).disabled=false}
 }
 $('shotFull').onclick=()=>takeShot('full');
 $('shotRegion').onclick=()=>takeShot('region');
+$('shotFreeform').onclick=()=>takeShot('freeform');
 $('shotWindow').onclick=()=>takeShot('window');
+$('shotLastRegion').onclick=()=>takeShot('last');
 async function shotSetting(patch,label){try{render(await window.wicked.settings(patch));inform(label)}catch(e){inform('Could not save screenshot option: '+msg(e))}}
 $('shotDelaySide').onchange=e=>shotSetting({shotDelay:Number(e.target.value)},Number(e.target.value)?`Capture delay: ${e.target.value} seconds.`:'Capture delay off.');
 $('shotFormatSide').onchange=e=>shotSetting({shotFormat:e.target.value},e.target.value==='jpg'?'Screenshots will save as JPG (smaller files).':'Screenshots will save as PNG (sharpest).');
 $('shotQualitySide').onchange=e=>shotSetting({shotJpgQuality:Number(e.target.value)},'JPG quality '+e.target.value+'.');
 $('shotLabelSide').onchange=e=>shotSetting({shotLabel:e.target.value.trim()},e.target.value.trim()?'File names will include your label.':'Screenshot label cleared.');
 $('shotCopySide').onchange=e=>shotSetting({shotCopy:e.target.checked},e.target.checked?'Saved screenshots will also copy to the clipboard.':'Screenshots will save without copying.');
+$('shotMagnifierSide').onchange=e=>shotSetting({shotMagnifier:e.target.checked},e.target.checked?'Magnifier loupe on while snipping.':'Magnifier loupe off.');
 $('shotCursorSide').onchange=e=>shotSetting({shotCursor:e.target.checked},e.target.checked?'Mouse cursor will be included in screenshots.':'Mouse cursor stays out of screenshots.');
 window.wicked.on('health',renderHealth);
 $('exportSide').onclick=()=>exportNow(clipId);$('showSelected').onclick=()=>clipId&&window.wicked.showClip(clipId);$('trimEnable').onchange=paintTrim;$('trimStart').oninput=()=>{$('trimEnable').checked=true;paintTrim()};$('trimEnd').oninput=()=>{$('trimEnable').checked=true;paintTrim()};

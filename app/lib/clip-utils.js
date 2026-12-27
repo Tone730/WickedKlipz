@@ -5,7 +5,7 @@ const DEFAULT_SETTINGS=Object.freeze({
   // Lighter out-of-the-box replay: 720p/30 uses a fraction of the CPU of 1080p/60.
   // The Max Quality preset still switches to native/60 when the PC can afford it.
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
-  shotMode:'region',shotDelay:0,shotCopy:true,shotFormat:'png',shotJpgQuality:90,shotCursor:false,shotLabel:'',storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
+  shotMode:'region',shotDelay:0,shotCopy:true,shotFormat:'png',shotJpgQuality:90,shotCursor:false,shotMagnifier:false,shotLastRegion:null,shotLabel:'',storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
   notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,startCaptureOnOpen:false,gameMode:false,lowResource:false,autoUpdateCheck:true,cloudUpload:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
@@ -18,6 +18,18 @@ const QUALITY_PRESETS=Object.freeze({
 const validKey=/^(?:[A-Z0-9]|F(?:[1-9]|1\d|2[0-4])|Up|Down|Left|Right|Space|Esc|Enter|Tab|Backspace|Delete|Insert|Home|End|PageUp|PageDown|Plus|Minus|Comma|Period|Slash|Backslash|Num\d|MediaPlayPause|MediaNextTrack|MediaPreviousTrack|\[|\]|Quote|Semicolon)$/i;
 function validateHotkey(s){if(typeof s!=='string'||s.length>70)return false;const arr=s.split('+').map(x=>x.trim());if(!arr.length||arr.some(x=>!x))return false;const last=arr.pop();const modifiers=['ctrl','control','command','commandorcontrol','alt','option','shift','super','meta','cmd'];const mods=arr.map(x=>x.toLowerCase());if(new Set(mods).size!==mods.length)return false;if(!mods.every(x=>modifiers.includes(x)))return false;if(!validKey.test(last))return false;return mods.length>0||/^F(?:[1-9]|1\d|2[0-4])$/i.test(last);}
 const asNumber=v=>(typeof v==='number'&&Number.isFinite(v))?v:(typeof v==='string'&&v.trim()!==''&&Number.isFinite(+v))?+v:NaN;
+
+// Last snip region (source px + frame size). Anything malformed becomes
+// null so a corrupt settings file can never break the selector.
+function sanitizeLastRegionSetting(value){
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const n=k=>asNumber(value[k]);
+  const r={x:n('x'),y:n('y'),width:n('width'),height:n('height'),frameWidth:n('frameWidth'),frameHeight:n('frameHeight')};
+  if(!Object.values(r).every(Number.isFinite))return null;
+  if(r.width<8||r.height<8||r.frameWidth<1||r.frameHeight<1||r.x<0||r.y<0)return null;
+  return {x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
+    frameWidth:Math.round(r.frameWidth),frameHeight:Math.round(r.frameHeight)};
+}
 function normalizeSettings(current,patch={}){
   // A corrupt/hand-edited settings.json can parse to an array, string or null;
   // spreading that would smuggle junk keys into every later save.
@@ -30,7 +42,7 @@ function normalizeSettings(current,patch={}){
   // 0 = keep every clip (unlimited). Otherwise keep the newest N and prune the rest.
   if('maxClips'in patch&&Number.isFinite(asNumber(patch.maxClips)))out.maxClips=Math.min(1000,Math.max(0,Math.floor(asNumber(patch.maxClips))));
   for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
-  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck','cloudUpload','shotCursor'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
+  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck','cloudUpload','shotCursor','shotMagnifier'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
   // Start-on-open is opt-in (default OFF: the app opens in standby and nothing
   // records until Start is clicked). Migration: the legacy autoStart key is
   // IGNORED wherever it appears — its old default was true, so a stored true
@@ -39,7 +51,8 @@ function normalizeSettings(current,patch={}){
   // this same patch path, so there is no safe way to honor it as a toggle.)
   if(typeof patch.startCaptureOnOpen==='boolean')out.startCaptureOnOpen=patch.startCaptureOnOpen;
   if(typeof out.startCaptureOnOpen!=='boolean')out.startCaptureOnOpen=false;
-  if('shotMode'in patch&&['region','full','window'].includes(patch.shotMode))out.shotMode=patch.shotMode;
+  if('shotMode'in patch&&['region','freeform','full','window'].includes(patch.shotMode))out.shotMode=patch.shotMode;
+  if('shotLastRegion'in patch)out.shotLastRegion=sanitizeLastRegionSetting(patch.shotLastRegion);
   if('shotDelay'in patch&&[0,3,5,10].includes(asNumber(patch.shotDelay)))out.shotDelay=asNumber(patch.shotDelay);
   // Screenshot save options: PNG + no cursor by default (the pre-Phase-9
   // behavior); JPG quality only matters when JPG is picked.
@@ -59,7 +72,9 @@ function normalizeSettings(current,patch={}){
   if('storageCapGB'in patch&&Number.isFinite(asNumber(patch.storageCapGB)))out.storageCapGB=Math.min(2000,Math.max(0,Math.floor(asNumber(patch.storageCapGB))));
   if('clipNamePrefix'in patch&&typeof patch.clipNamePrefix==='string'){const clean=sanitizeClipPrefix(patch.clipNamePrefix);if(clean)out.clipNamePrefix=clean}
   if(typeof out.autoUpdateCheck!=='boolean')out.autoUpdateCheck=true;
-  if(!['region','full','window'].includes(out.shotMode))out.shotMode='region';
+  if(!['region','freeform','full','window'].includes(out.shotMode))out.shotMode='region';
+  if(typeof out.shotMagnifier!=='boolean')out.shotMagnifier=false;
+  out.shotLastRegion=sanitizeLastRegionSetting(out.shotLastRegion);
   if(![0,3,5,10].includes(asNumber(out.shotDelay)))out.shotDelay=0;else out.shotDelay=asNumber(out.shotDelay);
   if(typeof out.shotCopy!=='boolean')out.shotCopy=true;
   if(!['png','jpg'].includes(out.shotFormat))out.shotFormat='png';

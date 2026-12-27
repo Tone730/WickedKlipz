@@ -17,7 +17,7 @@ function collectHealth(){
   lastBytesAt=now;lastBytes=totalBytes;
   window.wicked.captureHealth({active:!!recorder,fps:Number.isFinite(fps)?Math.round(fps*10)/10:null,width:width||null,height:height||null,kbps,encoder:encoderLabel,backend:captureMode,dropped:droppedChunks,backlogMB:+(pendingBytes/1048576).toFixed(2),uptime:recorder?Math.round((now-recorderStarted)/1000):0});
 }
-const bitrate=s=>Math.floor(({efficient:8000000,balanced:14000000,high:22000000}[s.quality]||14000000)*({'720p':.65,'1080p':1,'1440p':1.55,native:1}[s.resolution]||1)*(s.fps===30?.7:1));
+const bitrate=s=>Math.floor(({efficient:8000000,balanced:14000000,high:22000000}[s.quality]||14000000)*({'720p':.65,'1080p':1,'1440p':1.55,native:1}[s.resolution]||1)*(s.fps===30?.7:1)*(s.lowResource?.7:1));
 async function acquire(s,useNativeAudio){
   const sources=await window.wicked.sources();
   const src=sources.find(x=>x.id===s.captureSourceId)||sources.find(x=>x.name===s.captureSourceName)||sources.find(x=>x.kind===s.captureMode)||sources.find(x=>x.kind==='desktop');
@@ -62,12 +62,12 @@ async function start(){if(recorder||stream||stopping||starting)return;starting=t
     const streamMedia=new MediaStream([...input.getVideoTracks(),...audioTracks]);
     // Prefer hardware H.264 in Matroska: Chromium encodes AVC on the GPU (NVENC / Media Foundation),
     // which costs a fraction of the CPU the VP8 software encoder needs. Falls back to VP8 if unavailable.
-    const codecList=['video/x-matroska;codecs=avc1.64002A','video/x-matroska;codecs=avc1','video/mp4;codecs=avc1','video/webm;codecs=vp8,opus','video/webm;codecs=vp9,opus','video/webm'];
+    const codecList=['video/x-matroska;codecs=avc1.64002A','video/x-matroska;codecs=avc1','video/mp4;codecs=avc1','video/webm;codecs=vp8,opus','video/webm','video/webm;codecs=vp9,opus'];
     const codec=codecList.find(x=>MediaRecorder.isTypeSupported(x));
     if(!codec)throw Error('Wicked Clips could not find a supported MediaRecorder video encoder.');
     container=codec.includes('matroska')?'matroska':codec.includes('mp4')?'mp4':'webm';
     encoderLabel=codec.includes('avc1')?'H.264 GPU':codec.includes('vp9')?'VP9':'VP8 software';
-    const r=new MediaRecorder(streamMedia,{mimeType:codec,videoBitsPerSecond:bitrate(s),audioBitsPerSecond:160000});
+    const r=new MediaRecorder(streamMedia,{mimeType:codec,videoBitsPerSecond:bitrate(s),audioBitsPerSecond:s.lowResource?96000:160000});
     stream=input;recorder=r;chunkQueue=Promise.resolve();activeAudio=captureMode==='native'?true:audioTracks.length>0;
     r.addEventListener('dataavailable',ev=>{if(!ev.data.size)return;const blob=ev.data;pendingBytes+=blob.size;totalBytes+=blob.size;
       // Bounded queue: never let blob copies pile up in renderer memory.
@@ -78,9 +78,9 @@ async function start(){if(recorder||stream||stopping||starting)return;starting=t
     await window.wicked.start(container);created=true;
     // 1s chunks halve IPC traffic versus 500ms; the 2s FFmpeg segments and 6-minute
     // rolling window keep exactly the same recovery granularity.
-    r.start(1000);
+    r.start(s.lowResource?2000:1000);
     recorderStarted=Date.now();totalBytes=0;lastBytes=0;lastBytesAt=Date.now();
-    clearInterval(healthTimer);healthTimer=setInterval(collectHealth,2000);collectHealth();
+    clearInterval(healthTimer);healthTimer=setInterval(collectHealth,s.lowResource?5000:2000);collectHealth();
     await window.wicked.ready({audioActive:activeAudio});
   }catch(e){window.wicked.captureWarning('Could not start instant replay: '+error(e));if(created)await window.wicked.stop().catch(()=>{});if(input)input.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});stream=null;recorder=null;micStream=null;streamAudioContext=null;activeAudio=false;
     // start() installs the health interval before calling ready(); if ready() throws,
@@ -88,12 +88,12 @@ async function start(){if(recorder||stream||stopping||starting)return;starting=t
     clearInterval(healthTimer);healthTimer=null;try{collectHealth()}catch{}}
  finally{starting=false}}
 async function stop(){if(stopping)return;stopping=true;
- try{if(recorder&&recorder.state!=='inactive'){const r=recorder;const done=new Promise(resolve=>r.addEventListener('stop',resolve,{once:true}));r.stop();await done}await chunkQueue;
+ try{if(recorder&&recorder.state!=='inactive'){const r=recorder;const done=new Promise(resolve=>r.addEventListener('stop',resolve,{once:true}));r.stop();await Promise.race([done,new Promise(res=>setTimeout(res,5000))])}await Promise.race([chunkQueue,new Promise(res=>setTimeout(res,5000))]);
   await window.wicked.stop();
   if(stream)stream.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});
  }finally{clearInterval(healthTimer);healthTimer=null;recorder=null;stream=null;micStream=null;streamAudioContext=null;activeAudio=false;pendingBytes=0;stopping=false;try{collectHealth()}catch{}}}
 async function toggle(){if(starting||stopping)return;if(recorder)await stop();else await start()}
-async function reconfigure({id,patch}){try{state=await window.wicked.state();const changes=patch||{};const captureKeys=['resolution','fps','quality','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName'];const changed=k=>k in changes&&String(changes[k]??'')!==String(state.settings[k]??'');const modified=captureKeys.some(changed);const active=!!recorder;
+async function reconfigure({id,patch}){try{state=await window.wicked.state();const changes=patch||{};const captureKeys=['resolution','fps','quality','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName','lowResource'];const changed=k=>k in changes&&String(changes[k]??'')!==String(state.settings[k]??'');const modified=captureKeys.some(changed);const active=!!recorder;
    if(active&&modified)await stop();const next={...changes};for(const k of captureKeys)if(!changed(k))delete next[k];await window.wicked.settings(next);if(active&&modified){await start();if(!recorder)throw Error('Replay could not restart with the new settings.')}
    window.wicked.completeReconfigure({id,ok:true});
  }catch(e){window.wicked.completeReconfigure({id,ok:false,error:error(e)})}}

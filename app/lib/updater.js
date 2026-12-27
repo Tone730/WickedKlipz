@@ -16,7 +16,7 @@ const AUTO_UPDATE_ENABLED=false;
 
 function notesText(notes){
   if(!notes)return '';
-  if(Array.isArray(notes))return notes.map(n=>`${n.version?`v${n.version}: `:''}${String(n.note||'')}`).join('\n').trim();
+  if(Array.isArray(notes))return notes.filter(Boolean).map(n=>`${n.version?`v${n.version}: `:''}${String(n.note||'')}`).join('\n').trim();
   return String(notes).replace(/<br\s*\/?>/gi,'\n').replace(/<\/(p|li|div|h\d)>/gi,'\n').replace(/<[^>]+>/g,'').replace(/\n{3,}/g,'\n\n').trim();
 }
 
@@ -74,7 +74,7 @@ function createUpdater({onStatus,onReady,onError}={}){
     return true;
   }
   function install(){
-    if(!autoUpdater)return false;
+    if(!autoUpdater||status.state!=='ready')return false;
     setImmediate(()=>autoUpdater.quitAndInstall(false,true));
     return true;
   }

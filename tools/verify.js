@@ -2,23 +2,30 @@
 // Sanity-check the recovered source tree against the pristine shipped ASAR.
 const fs = require('node:fs');
 const path = require('node:path');
-const asar = require('@electron/asar');
 const sha = require('./sha256');
 
 const root = path.resolve(__dirname, '..');
 const pristine = path.join(root, '_original', 'app.asar');
 const working = path.join(root, 'app');
 
-const originalHash = sha(pristine);
-const listed = asar.listPackage(pristine).map(p => p.replace(/^[/\\]+/, '').replace(/\\/g, '/')).filter(Boolean);
-const files = listed.filter(p => !p.endsWith('/'));
+// The pristine ASAR and @electron/asar only exist on the maintainer's machine /
+// after a root install. CI installs app deps only, so both are optional here:
+// a fresh clone must still run every guard below instead of dying at require().
+let originalHash = null, files = [];
+try {
+  const asar = require('@electron/asar');
+  if (fs.existsSync(pristine)) {
+    originalHash = sha(pristine);
+    files = asar.listPackage(pristine).map(p => p.replace(/^[/\\]+/, '').replace(/\\/g, '/')).filter(p => p && !p.endsWith('/'));
+  }
+} catch { /* optional pristine comparison unavailable */ }
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
   'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js'];
 
-console.log('Pristine app.asar :', originalHash, `(${fs.statSync(pristine).size} bytes)`);
-console.log('Files in ASAR     :', files.length);
+console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
+console.log('Files in ASAR     :', files.length || 'SKIP');
 for (const f of required) {
   const ok = fs.existsSync(path.join(working, f));
   console.log(`  ${ok ? 'OK ' : 'MISSING'}  app/${f}`);
@@ -27,7 +34,7 @@ for (const f of required) {
 const packed = path.join(root, 'dist-packed', 'app.asar');
 if (fs.existsSync(packed)) {
   console.log('Packed build      :', sha(packed), `(${fs.statSync(packed).size} bytes)`);
-  console.log('  identical to shipped:', sha(packed) === originalHash);
+  console.log('  identical to shipped:', originalHash ? sha(packed) === originalHash : 'SKIP');
 }
 
 // Branding checks — no first-party source should still mention the old name.
@@ -223,9 +230,9 @@ const gameMode = /gameMode:false/.test(utilsSrc)
 const perfIdle = /disable-backgrounding-occluded-windows/.test(mainSrc)
   && /disable-renderer-backgrounding/.test(mainSrc)
   && /CalculateNativeWinOcclusion/.test(mainSrc)
-  && /r\.start\(1000\)/.test(captureSrc)
-  && /setInterval\(collectHealth,2000\)/.test(captureSrc)
-  && /setInterval\(\(\)=>send\('health',captureHealth\),2000\)/.test(mainSrc)
+  && /r\.start\(s\.lowResource\?2000:1000\)/.test(captureSrc)
+  && /setInterval\(collectHealth,s\.lowResource\?5000:2000\)/.test(captureSrc)
+  && /anyVisible/.test(mainSrc) && /send\('health',captureHealth\)/.test(mainSrc)
   && /side\.showInactive\(\);side\.setAlwaysOnTop\(true\)/.test(mainSrc)
   && /,15000\);/.test(overlaySrc)
   && /fps:30,quality:'efficient',resolution:'720p'/.test(utilsSrc);
@@ -320,5 +327,76 @@ for (const [label, ok] of [
 const hasWLogo = /logo-emblem">W</.test(indexSrc) && /rail-crown">WC</.test(indexSrc);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');
 if (!hasWLogo) process.exitCode = 1;
-console.log('Native helper     :', fs.existsSync(path.join(root, 'bin', 'WickedAudio.exe')) ? 'OK WickedAudio.exe' : 'FAIL');
-if (!fs.existsSync(path.join(root, 'bin', 'WickedAudio.exe'))) process.exitCode = 1;
+const requireBin = process.env.WC_REQUIRE_BIN === '1';
+for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
+  const present = fs.existsSync(path.join(root, 'bin', binName));
+  console.log(('bin/' + binName).padEnd(20) + ':', present ? 'OK' : (requireBin ? 'FAIL (required for packaging)' : 'SKIP (not in repo; needed before npm run dist)'));
+  if (!present && requireBin) process.exitCode = 1;
+}
+
+// ---- Executed unit tests (pure logic) + syntax compile + version consistency ----
+// Regex guards above encode regression history; these actually run the code, so a
+// behavior break fails CI even when every string is still present.
+{
+  const vm = require('node:vm');
+  let passed = 0, failed = 0;
+  const check = (name, cond) => { if (cond) passed++; else { failed++; console.log('  UNIT FAIL:', name); } };
+  const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
+
+  for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js']) {
+    try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
+    catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
+  }
+
+  const u = require('../app/lib/clip-utils');
+  const seg = require('../app/lib/segments');
+  check('lowResource defaults OFF', u.DEFAULT_SETTINGS.lowResource === false);
+  check('autoStart default preserved', u.DEFAULT_SETTINGS.autoStart === true);
+  eq('normalize corrupt current', u.normalizeSettings(null, 'junk').duration, 60);
+  eq('normalize drops unknown keys', 'evil' in u.normalizeSettings({ evil: 1 }, {}), false);
+  eq('maxClips null keeps cap (not unlimited)', u.normalizeSettings(u.DEFAULT_SETTINGS, { maxClips: null }).maxClips, 50);
+  eq('maxClips 0 = unlimited when explicit', u.normalizeSettings(u.DEFAULT_SETTINGS, { maxClips: 0 }).maxClips, 0);
+  eq('boolean string rejected', u.normalizeSettings(u.DEFAULT_SETTINGS, { lowResource: 'false' }).lowResource, false);
+  eq('boolean true accepted', u.normalizeSettings(u.DEFAULT_SETTINGS, { lowResource: true }).lowResource, true);
+  eq('fps string accepted', u.normalizeSettings(u.DEFAULT_SETTINGS, { fps: '60' }).fps, 60);
+  eq('fps 999 rejected', u.normalizeSettings(u.DEFAULT_SETTINGS, { fps: 999 }).fps, 30);
+  check('bare hotkey rejected', u.validateHotkey('S') === false);
+  check('F-key hotkey allowed', u.validateHotkey('F9') === true);
+  check('duplicate modifier rejected', u.validateHotkey('Ctrl+Ctrl+S') === false);
+  check('default clip hotkey valid', u.validateHotkey(u.DEFAULT_SETTINGS.clipHotkey) === true);
+  check('default screenshot hotkey valid', u.validateHotkey(u.DEFAULT_SETTINGS.screenshotHotkey) === true);
+  eq('fmt Infinity', u.fmt(Infinity), '0s');
+  eq('human NaN', u.human(NaN), '0.0 MB');
+  check('estimate feasible normal', u.estimateOutput(60, 24).feasible === true);
+  check('estimate infeasible flagged', u.estimateOutput(3600, 8).feasible === false);
+  eq('trim basic', u.normalizeTrim(60, 10, 25), { start: 10, end: 25, duration: 15 });
+  eq('trim too short', u.normalizeTrim(60, 10, 10.2), null);
+  eq('prune keeps newest', u.clipsToPrune([{ created: 1 }, { created: 3 }, { created: 2 }], 2).map(c => c.created), [1]);
+  eq('prune unlimited', u.clipsToPrune([{ created: 1 }], 0), []);
+
+  eq('concat apostrophe path', seg.concatListContent(["C:\\Users\\O'Brien\\seg_000000001.mkv"]),
+    "file 'C:/Users/O'\\''Brien/seg_000000001.mkv'\n");
+  eq('select excludes latest + future', seg.selectSegments(
+    [{ path: 'a', mtime: 1000, size: 2000 }, { path: 'b', mtime: 9999999999999, size: 2000 }], 60, 2000, false).map(x => x.path), ['a']);
+  eq('select invalid now', seg.selectSegments([{ path: 'a', mtime: 1, size: 2000 }], 60, NaN, false), []);
+  eq('stale protects newest', seg.staleSegments(
+    [{ path: 'a', mtime: 0, size: 1 }, { path: 'b', mtime: 0, size: 1 }], 1000000, 330000).map(x => x.path), ['a']);
+  eq('listSegments missing dir', seg.listSegments(path.join(root, 'no-such-dir-xyz')), []);
+
+  const rootPkg = require('../package.json'), appPkg = require('../app/package.json');
+  const rootLock = require('../package-lock.json'), appLock = require('../app/package-lock.json');
+  check('root/app version match', rootPkg.version === appPkg.version);
+  check('root lock version match', rootLock.version === rootPkg.version && rootLock.packages[''].version === rootPkg.version);
+  check('app lock version match', appLock.version === appPkg.version && appLock.packages[''].version === appPkg.version);
+  check('auto-update still off', /AUTO_UPDATE_ENABLED\s*=\s*false/.test(fs.readFileSync(path.join(working, 'lib/updater.js'), 'utf8')));
+  check('VP8 preferred over VP9 software', captureSrc.indexOf('vp8,opus') < captureSrc.indexOf('vp9,opus'));
+  check('ffmpeg timeout guard present', /activeFfmpeg/.test(mainSrc) && /FFmpeg timed out/.test(mainSrc));
+  check('low-resource toggle in UI', /id="lowResource"/.test(indexSrc) && /lowResource:\$\('lowResource'\)\.checked/.test(rendererSrc));
+  check('version visible in UI', /id="appVersion"/.test(indexSrc) && /version:app\.getVersion\(\)/.test(mainSrc));
+  check('no innerHTML error injection', !/innerHTML='[^']*'\+msg\(e\)/.test(rendererSrc));
+  check('video preview gets a source', /vid\.preload='metadata';vid\.src=url/.test(rendererSrc));
+
+  console.log('Unit tests        :', failed ? `FAIL ${failed}/${passed + failed}` : `OK ${passed}/${passed}`);
+  if (failed) process.exitCode = 1;
+}

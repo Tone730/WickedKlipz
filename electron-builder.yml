@@ -10,6 +10,7 @@ directories:
 files:
   - "**/*"
   - "!**/*.md"
+  - "!**/package-lock.json"
   # Packaged builds always use extraResources/bin/ffmpeg.exe. The dev-only
   # ffmpeg-static package is ~82 MB and must not ship inside app.asar.
   - "!**/node_modules/ffmpeg-static/**/*"
@@ -34,11 +35,13 @@ asarUnpack:
   - "**/node_modules/zlibjs/**/*"
   - "tessdata/**/*"
 
+# Allowlist only: whatever else happens to sit in bin/ must never ship.
 extraResources:
   - from: bin
     to: bin
     filter:
-      - "**/*"
+      - "ffmpeg.exe"
+      - "WickedAudio.exe"
 
 win:
   target:

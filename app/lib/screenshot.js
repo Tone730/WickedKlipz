@@ -5,7 +5,7 @@
 // Ideas only from ShareX/Greenshot-style tools — no copied code or assets.
 const SHOT_FORMATS=Object.freeze(['png','jpg']);
 const SHOT_DELAYS=Object.freeze([0,3,5,10]);
-const SHOT_MODES=Object.freeze(['region','full','window']);
+const SHOT_MODES=Object.freeze(['region','freeform','full','window']);
 const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
 const finite=(v,fallback=0)=>Number.isFinite(+v)?+v:fallback;
 
@@ -100,6 +100,75 @@ function nextStepNumber(strokes){
 function isOwnWindowTitle(name){
   return /^wicked clips\b/i.test(String(name||'').trim());
 }
+
+// --- Snip geometry (Phase 11): freeform cut-out + last-region repeat. ---
+// Freeform points are stored normalized to their bounding box (0..1), so
+// moving/resizing the box scales the cut-out with it, exactly like the
+// rectangle handles. The sandboxed selector mirrors these formulas.
+function polygonBounds(points){
+  const pts=(Array.isArray(points)?points:[]).filter(pt=>Number.isFinite(+pt?.x)&&Number.isFinite(+pt?.y));
+  if(!pts.length)return null;
+  let l=Infinity,t=Infinity,r=-Infinity,b=-Infinity;
+  for(const pt of pts){l=Math.min(l,+pt.x);t=Math.min(t,+pt.y);r=Math.max(r,+pt.x);b=Math.max(b,+pt.y)}
+  return {left:l,top:t,width:r-l,height:b-t};
+}
+// Clean a raw drag path: drop points closer than minDist to the previous
+// kept point (a shaky hand should not store thousands of points), cap the
+// total, and require a real shape (>=3 points, >=8px box) or return null.
+function normalizeFreeform(points,minDist=3,maxPoints=600){
+  const raw=(Array.isArray(points)?points:[]).filter(pt=>Number.isFinite(+pt?.x)&&Number.isFinite(+pt?.y));
+  const kept=[];
+  for(const pt of raw){
+    const last=kept[kept.length-1];
+    if(!last||Math.hypot(+pt.x-last.x,+pt.y-last.y)>=minDist)kept.push({x:+pt.x,y:+pt.y});
+    if(kept.length>=maxPoints)break;
+  }
+  if(kept.length<3)return null;
+  const box=polygonBounds(kept);
+  if(!box||box.width<8||box.height<8)return null;
+  return {box,polygon:kept.map(pt=>({x:(pt.x-box.left)/box.width,y:(pt.y-box.top)/box.height}))};
+}
+// Normalized polygon -> absolute points inside a (possibly moved/resized) box.
+function polygonInBox(polygon,box){
+  return (Array.isArray(polygon)?polygon:[]).map(pt=>({
+    x:box.left+clamp(finite(pt?.x),0,1)*box.width,
+    y:box.top+clamp(finite(pt?.y),0,1)*box.height}));
+}
+function pointInPolygon(point,polygon){
+  const pts=Array.isArray(polygon)?polygon:[];
+  let inside=false;
+  for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+    const xi=+pts[i].x,yi=+pts[i].y,xj=+pts[j].x,yj=+pts[j].y;
+    if(((yi>point.y)!==(yj>point.y))&&(point.x<(xj-xi)*(point.y-yi)/(yj-yi)+xi))inside=!inside;
+  }
+  return inside;
+}
+// Last snip region, stored in source pixels with the frame size it came
+// from. Repeating it on a different resolution scales proportionally and
+// clamps into the current frame instead of landing off-screen.
+function sanitizeLastRegion(value){
+  if(!value||typeof value!=='object')return null;
+  const r={x:finite(value.x,NaN),y:finite(value.y,NaN),width:finite(value.width,NaN),height:finite(value.height,NaN),
+    frameWidth:finite(value.frameWidth,NaN),frameHeight:finite(value.frameHeight,NaN)};
+  if(!Object.values(r).every(Number.isFinite))return null;
+  if(r.width<8||r.height<8||r.frameWidth<1||r.frameHeight<1||r.x<0||r.y<0)return null;
+  return {x:Math.round(r.x),y:Math.round(r.y),width:Math.round(r.width),height:Math.round(r.height),
+    frameWidth:Math.round(r.frameWidth),frameHeight:Math.round(r.frameHeight)};
+}
+function lastRegionRect(last,frame){
+  const clean=sanitizeLastRegion(last);
+  if(!clean||!frame||!(frame.width>0)||!(frame.height>0))return null;
+  const sx=frame.width/clean.frameWidth,sy=frame.height/clean.frameHeight;
+  return clampRect({x:clean.x*sx,y:clean.y*sy,width:clean.width*sx,height:clean.height*sy},frame.width,frame.height);
+}
+// Source-pixel rect -> CSS box in the selector viewport (inverse of
+// cssBoxToSourceRect), for painting a repeated last region.
+function sourceRectToCssBox(rect,viewport,frame){
+  const sx=viewport.width/Math.max(1,frame.width),sy=viewport.height/Math.max(1,frame.height);
+  return {left:viewport.left+rect.x*sx,top:viewport.top+rect.y*sy,width:rect.width*sx,height:rect.height*sy};
+}
+
 module.exports={SHOT_FORMATS,SHOT_DELAYS,SHOT_MODES,clampRect,displayCaptureSize,
   cssBoxToSourceRect,cursorToSource,shotFormat,shotQuality,shotDelay,shotMode,
-  sanitizeShotLabel,shotFileName,planShotShare,nextStepNumber,isOwnWindowTitle};
+  sanitizeShotLabel,shotFileName,planShotShare,nextStepNumber,isOwnWindowTitle,
+  polygonBounds,normalizeFreeform,polygonInBox,pointInPolygon,sanitizeLastRegion,lastRegionRect,sourceRectToCssBox};

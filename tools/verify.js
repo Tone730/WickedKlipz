@@ -574,6 +574,58 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
     shot.isOwnWindowTitle('Wicked Clips — Side Command Center') === true
     && shot.isOwnWindowTitle('Wicked Clips — Screenshot') === true
     && shot.isOwnWindowTitle('My Screenshot Notes') === false);
+  // Phase 11: snip upgrade — explicit Snip Region / Freeform / Full Screen /
+  // Window everywhere, freeform cut-out geometry, last-region repeat, loupe
+  // toggle OFF by default.
+  eq('freeform mode valid everywhere', [shot.shotMode('freeform'),
+    u.normalizeSettings(u.DEFAULT_SETTINGS, { shotMode: 'freeform' }).shotMode], ['freeform', 'freeform']);
+  check('loupe off by default, toggle accepted', u.DEFAULT_SETTINGS.shotMagnifier === false
+    && u.normalizeSettings(u.DEFAULT_SETTINGS, { shotMagnifier: true }).shotMagnifier === true
+    && u.normalizeSettings({ shotMagnifier: 'yes' }, {}).shotMagnifier === false);
+  eq('freeform normalize bbox + normalized polygon',
+    shot.normalizeFreeform([{ x: 100, y: 50 }, { x: 300, y: 50 }, { x: 300, y: 150 }, { x: 100, y: 150 }]),
+    { box: { left: 100, top: 50, width: 200, height: 100 },
+      polygon: [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }] });
+  check('freeform rejects click/tiny/junk', shot.normalizeFreeform([{ x: 5, y: 5 }]) === null
+    && shot.normalizeFreeform([{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 4 }]) === null
+    && shot.normalizeFreeform(null) === null && shot.normalizeFreeform([{ x: 'a' }, {}, null]) === null);
+  check('freeform dedupes shaky points', (() => {
+    const pts = []; for (let i = 0; i <= 100; i++) pts.push({ x: i, y: (i % 2) });
+    pts.push({ x: 100, y: 80 }, { x: 0, y: 80 });
+    const shape = shot.normalizeFreeform(pts, 10);
+    return shape && shape.polygon.length < 30 && shape.box.width === 100;
+  })());
+  eq('freeform polygon scales with moved/resized box',
+    shot.polygonInBox([{ x: 0, y: 0 }, { x: 1, y: 0.5 }], { left: 10, top: 20, width: 200, height: 100 }),
+    [{ x: 10, y: 20 }, { x: 210, y: 70 }]);
+  check('point in freeform polygon', shot.pointInPolygon({ x: 50, y: 50 },
+      [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }]) === true
+    && shot.pointInPolygon({ x: 150, y: 50 },
+      [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }]) === false);
+  eq('last region repeats same frame', shot.lastRegionRect(
+    { x: 100, y: 50, width: 400, height: 200, frameWidth: 1920, frameHeight: 1080 },
+    { width: 1920, height: 1080 }), { x: 100, y: 50, width: 400, height: 200 });
+  eq('last region scales to new resolution', shot.lastRegionRect(
+    { x: 100, y: 50, width: 400, height: 200, frameWidth: 1920, frameHeight: 1080 },
+    { width: 3840, height: 2160 }), { x: 200, y: 100, width: 800, height: 400 });
+  check('last region junk rejected', shot.sanitizeLastRegion({ x: -1, y: 0, width: 50, height: 50, frameWidth: 10, frameHeight: 10 }) === null
+    && shot.lastRegionRect(null, { width: 10, height: 10 }) === null
+    && u.normalizeSettings(u.DEFAULT_SETTINGS, { shotLastRegion: { x: 'a' } }).shotLastRegion === null);
+  eq('last region stored via settings', u.normalizeSettings(u.DEFAULT_SETTINGS,
+    { shotLastRegion: { x: 1, y: 2, width: 30, height: 40, frameWidth: 1920, frameHeight: 1080 } }).shotLastRegion,
+    { x: 1, y: 2, width: 30, height: 40, frameWidth: 1920, frameHeight: 1080 });
+  eq('source rect to css box at 2x DPI', shot.sourceRectToCssBox(
+    { x: 960, y: 540, width: 960, height: 540 },
+    { left: 0, top: 0, width: 1920, height: 1080 },
+    { width: 3840, height: 2160 }), { left: 480, top: 270, width: 480, height: 270 });
+  check('explicit snip options on every surface',
+    /SNIP REGION/.test(overlayHtml) && /FREEFORM SNIP/.test(overlayHtml) && /id="shotFreeform"/.test(overlayHtml)
+    && /id="shotLastRegion"/.test(overlayHtml) && /data-shot="freeform"/.test(indexSrc)
+    && /data-shot="region"/.test(indexSrc) && /Snip Region/.test(shotHtml) && /Freeform/.test(shotHtml)
+    && /value="freeform"/.test(indexSrc) && /id="shotMagnifier"/.test(indexSrc));
+  check('freeform selector flow wired', /function normalizeFreeform/.test(shotJs)
+    && /drawFreeformOverlay/.test(shotJs) && /pending\.source==='freeform'/.test(shotJs)
+    && /repeatLastRegion/.test(shotJs) && /dblclick/.test(shotJs) && /magnifierOn/.test(shotJs));
   check('panel shots tab wired', /data-panel="shots"/.test(overlayHtml) && /id="pane-shots"/.test(overlayHtml)
     && /id="shotFull"/.test(overlayHtml) && /id="shotRegion"/.test(overlayHtml) && /id="shotWindow"/.test(overlayHtml)
     && /id="shotRecent"/.test(overlayHtml) && /screenshotQuick/.test(overlaySrc) && /renderShots/.test(overlaySrc));

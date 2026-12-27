@@ -10,6 +10,7 @@
 <body>
 <div class="shot-layer" id="layer">
   <img id="frame" alt="Frozen desktop frame">
+  <canvas id="freeformCanvas" class="freeform-canvas hidden"></canvas>
   <canvas id="annotCanvas" class="annot-canvas hidden"></canvas>
   <div id="selection" class="selection hidden">
     <i class="handle nw" data-h="nw"></i><i class="handle n" data-h="n"></i><i class="handle ne" data-h="ne"></i>
@@ -26,9 +27,12 @@
     <span class="brand">WICKED <b>CLIPS</b> <i>//</i> SCREENSHOT</span>
     <span class="sep"></span>
     <div class="group" id="modeGroup">
-      <button id="modeRegion" class="shot-btn mode active" type="button" title="Region — R">Region</button>
-      <button id="fullBtn" class="shot-btn mode" type="button" title="Full screen — F">Full</button>
+      <button id="modeRegion" class="shot-btn mode active" type="button" title="Snip region: drag a rectangle cut-out — R">▭ Snip Region</button>
+      <button id="modeFreeform" class="shot-btn mode" type="button" title="Freeform snip: draw around what you want to cut out — X">✂ Freeform</button>
+      <button id="fullBtn" class="shot-btn mode" type="button" title="Full screen — F">Full Screen</button>
       <button id="modeWindow" class="shot-btn mode" type="button" title="Window — W">Window</button>
+      <button id="lastRegionBtn" class="shot-btn hidden" type="button" title="Repeat your last snip region — L">↺ Last Region</button>
+      <button id="loupeBtn" class="shot-btn" type="button" title="Magnifier loupe — M (off by default)">🔍 Loupe</button>
     </div>
     <span class="sep hidden" id="toolSep"></span>
     <div class="group hidden" id="annotTools">

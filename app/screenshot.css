@@ -49,3 +49,6 @@ html,body{height:100%;margin:0;overflow:hidden;background:transparent;font-famil
 .shot-label::placeholder{color:#8f848c}
 .text-tool-input{position:absolute;z-index:14;border:1px solid #ff4058;border-radius:8px;background:#0c0a0ef5;color:#fff;font-size:14px;font-weight:700;padding:7px 10px;width:220px;box-shadow:0 12px 30px #000a}
 .review{flex-wrap:wrap;justify-content:center}
+
+.freeform-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:3}
+.shot-btn.active-toggle{border-color:#ff4058;background:#421c28;color:#ffd9df}

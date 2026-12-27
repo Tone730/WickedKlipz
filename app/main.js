@@ -1,7 +1,7 @@
 'use strict';
 const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard,ClipboardItem,nativeImage}=require('electron');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
-const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune}=require('./lib/clip-utils');
+const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 app.setAppUserModelId('com.wickeddevelopment.clips');
@@ -370,7 +370,8 @@ function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settin
 function addBookmark(){
   if(!recording){notice('Replay is not running','Start the replay buffer before dropping a bookmark.');return}
   const now=Date.now();bookmarks.push(now);bookmarks=bookmarks.filter(t=>now-t<6*60000).slice(-120);
-  notice('Bookmark added','It will be marked on the next saved clip.',false);update();
+  notice('Bookmark added',settings.bookmarkSavesClip?'Saving this clip now — the bookmark is marked on it.':'It will be marked on the next saved clip.',false);update();
+  if(settings.bookmarkSavesClip)saveReplay().catch(e=>notice('Clip failed',error(e)));
 }
 function addClipMarker(id,seconds){
   const c=safeClip(id);const at=Math.max(0,Math.min(Number(c.duration)||0,Number(seconds)||0));
@@ -516,13 +517,13 @@ function sanitizeCatalog(raw){
       size:Number.isFinite(+c.size)?Math.max(0,+c.size):0,created:Number.isFinite(+c.created)?+c.created:0,
       duration:Number.isFinite(+c.duration)?Math.max(0,+c.duration):0,
       kind:['original','discord','vertical','gif','still','raw'].includes(c.kind)?c.kind:'original',
-      markers:Array.isArray(c.markers)?c.markers.filter(m=>m&&Number.isFinite(+m.seconds)).slice(0,60).map(m=>({seconds:+m.seconds,label:String(m.label||'Bookmark').slice(0,40)})):[]});
+      markers:Array.isArray(c.markers)?c.markers.filter(m=>m&&Number.isFinite(+m.seconds)).slice(0,60).map(m=>({seconds:+m.seconds,label:String(m.label||'Bookmark').slice(0,40)})):[],source:typeof c.source==='string'?c.source.slice(0,120):''});
   }
   return out;
 }
 function catalog(item){clips.unshift(item);write(catalogFile(),clips);send('library',listClips());return item}
 
-function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers})=>({id,name,size,created,duration,kind,markers:markers||[]}))}
+function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers,source})=>({id,name,size,created,duration,kind,markers:markers||[],source:source||''}))}
 function safeClip(id){const c=clips.find(x=>x.id===String(id));if(!c||!fs.existsSync(c.path))throw Error('Clip file is missing. Refresh your clip library.');return c}
 
 // Recently Deleted: trashing a saved clip moves its file into a hidden subfolder and keeps
@@ -620,7 +621,10 @@ async function enforceRetention(){
   pruningClips=true;
   try{
     const limit=Number(settings.maxClips)||0;
-    const doomed=clipsToPrune(clips,limit).filter(c=>!activeClipPaths.has(c.path));
+    const capGB=Number(settings.storageCapGB)||0;
+    const byCount=clipsToPrune(clips,limit);
+    const byBytes=capGB>0?clipsToPruneBytes(clips,capGB*1073741824):[];
+    const doomed=[...new Map([...byCount,...byBytes].map(c=>[c.id,c])).values()].filter(c=>!activeClipPaths.has(c.path));
     if(!doomed.length)return;
     // Drop pruned clips from the in-memory catalog AND tell the renderer first, then
     // delete the files. This closes the window where a clip is still addressable by
@@ -630,7 +634,7 @@ async function enforceRetention(){
     write(catalogFile(),clips);
     send('library',listClips());
     for(const c of doomed){try{await fs.promises.unlink(c.path)}catch{}}
-    notice('Clip library trimmed',`Removed ${doomed.length} oldest clip${doomed.length===1?'':'s'} (keeping the newest ${limit}).`);
+    notice('Clip library trimmed',`Removed ${doomed.length} oldest clip${doomed.length===1?'':'s'}${limit?` (keeping the newest ${limit})`:''}${capGB>0?` to stay under ${capGB} GB`:''}.`);
   }finally{
     pruningClips=false;
     if(retentionAgain){retentionAgain=false;setImmediate(()=>{enforceRetention().catch(()=>{})})}
@@ -667,7 +671,7 @@ async function saveReplay(){
   // reconfigure/stop between queueing and execution can delete the segment dir
   // while the queued save is still waiting its turn.
   holdSaveDir(ctx.dir);
-  const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`Wicked_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
+  const job=async()=>{let paths=[];const manifest=path.join(ctx.dir,`clip_${Date.now()}_${Math.floor(Math.random()*10000)}.txt`),out=unique(path.join(outputDir(),`${sanitizeClipPrefix(settings.clipNamePrefix)||'Wicked'}_${new Date().toISOString().replace(/[:.]/g,'-')}_${wanted}s.${ext}`));
     try{
       // Prefer completed segments; fall back only when no completed segment exists.
       let picked=selectSegments(listSegments(ctx.dir),wanted,requestedAt,recording);
@@ -687,7 +691,7 @@ async function saveReplay(){
       const clipStart=requestedAt-seconds*1000,now=Date.now();
       const markers=bookmarks.filter(t=>t>=clipStart&&t<=requestedAt+2000).map(t=>({seconds:+Math.max(0,Math.min(seconds,(t-clipStart)/1000)).toFixed(1),label:'Bookmark'}));
       bookmarks=bookmarks.filter(t=>now-t<6*60000).slice(-120);
-      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:requestedAt,duration:seconds,kind:'original',markers});
+      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:requestedAt,duration:seconds,kind:'original',markers,source:(liveSource||settings.captureSourceName||'').slice(0,120)});
       notice('Clip saved!',`${fmt(seconds)} • ${human(st.size)} • Full quality`);
       lastSaveError='';
       if(settings.soundAlerts)captureCommand({action:'chime'});return item;
@@ -897,7 +901,7 @@ function diagnostics(){const m=metrics();return {
   os:`${os.type()} ${os.release()} (${os.arch()})`,ffmpeg:ffmpegVersion(),encoder:exportEncoder,
   audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,lastSaveError,
   captureDesired,recording,gameMode:!!settings.gameMode,
-  userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,
+  userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,storageCapGB:Number(settings.storageCapGB)||0,lowResource:!!settings.lowResource,
   packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length
 }}
 async function testExport(){
@@ -923,6 +927,7 @@ ipcMain.on('capture-ready',ev=>{
   for(const payload of queued)dispatchCapture(payload);
   update();
 });
+ipcMain.handle('cancel-export',()=>{if(!processing)return false;let killed=0;for(const cmd of activeFfmpeg){try{cmd.kill();killed++}catch{}}if(killed)notice('Export cancelled','The export was stopped. Your original clip is untouched.',false);return killed>0});
 ipcMain.handle('diagnostics',()=>diagnostics());
 ipcMain.handle('test-export',()=>testExport());
 ipcMain.handle('copy-text',(_e,text)=>{clipboard.writeText(String(text||''));return true});

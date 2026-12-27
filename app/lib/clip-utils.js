@@ -5,7 +5,7 @@ const DEFAULT_SETTINGS=Object.freeze({
   // Lighter out-of-the-box replay: 720p/30 uses a fraction of the CPU of 1080p/60.
   // The Max Quality preset still switches to native/60 when the PC can afford it.
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
-  shotMode:'region',shotDelay:0,shotCopy:true,
+  shotMode:'region',shotDelay:0,shotCopy:true,storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
   notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,autoStart:true,gameMode:false,lowResource:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
@@ -30,7 +30,7 @@ function normalizeSettings(current,patch={}){
   // 0 = keep every clip (unlimited). Otherwise keep the newest N and prune the rest.
   if('maxClips'in patch&&Number.isFinite(asNumber(patch.maxClips)))out.maxClips=Math.min(1000,Math.max(0,Math.floor(asNumber(patch.maxClips))));
   for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
-  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart','gameMode','shotCopy','lowResource'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
+  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
   if('shotMode'in patch&&['region','full','window'].includes(patch.shotMode))out.shotMode=patch.shotMode;
   if('shotDelay'in patch&&[0,3,5,10].includes(asNumber(patch.shotDelay)))out.shotDelay=asNumber(patch.shotDelay);
   if('audioMode'in patch&&['none','system','mic','both'].includes(patch.audioMode))out.audioMode=patch.audioMode;
@@ -42,6 +42,9 @@ function normalizeSettings(current,patch={}){
   if('quality'in patch&&['efficient','balanced','high'].includes(patch.quality))out.quality=patch.quality;
   if('resolution'in patch&&['720p','1080p','1440p','native'].includes(patch.resolution))out.resolution=patch.resolution;
   if('output'in patch&&typeof patch.output==='string'&&patch.output.length<1024)out.output=patch.output;
+  // 0 = no size cap (off by default). Otherwise oldest clips prune past the cap.
+  if('storageCapGB'in patch&&Number.isFinite(asNumber(patch.storageCapGB)))out.storageCapGB=Math.min(2000,Math.max(0,Math.floor(asNumber(patch.storageCapGB))));
+  if('clipNamePrefix'in patch&&typeof patch.clipNamePrefix==='string'){const clean=sanitizeClipPrefix(patch.clipNamePrefix);if(clean)out.clipNamePrefix=clean}
   return out;
 }
 function fmt(s){s=Number.isFinite(+s)?Math.max(0,Math.round(+s)):0;return s>=60?`${Math.floor(s/60)}m${s%60?' '+s%60+'s':''}`:`${s}s`}
@@ -55,4 +58,19 @@ function clipsToPrune(clips,maxClips){
   if(!limit||!Array.isArray(clips)||clips.length<=limit)return [];
   return [...clips].sort((a,b)=>(+b.created||0)-(+a.created||0)).slice(limit);
 }
-module.exports={DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,normalizeTrim,clipsToPrune};
+function sanitizeClipPrefix(s){return String(s||'').replace(/[<>:"/\\|?*\x00-\x1f]/g,'').replace(/\s+/g,' ').trim().replace(/[. ]+$/,'').slice(0,40)}
+// Oldest-first pruning until the library fits a byte cap. Pure; favorites are
+// protected by the caller passing only eligible clips if it wants that policy.
+function clipsToPruneBytes(clips,capBytes){
+  const cap=Number.isFinite(+capBytes)?Math.max(0,+capBytes):0;
+  if(!cap||!Array.isArray(clips))return [];
+  let total=clips.reduce((sum,c)=>sum+(Number.isFinite(+c.size)?+c.size:0),0);
+  if(total<=cap)return [];
+  const doomed=[];
+  for(const c of [...clips].sort((a,b)=>(+a.created||0)-(+b.created||0))){
+    if(total<=cap)break;
+    doomed.push(c);total-=Number.isFinite(+c.size)?+c.size:0;
+  }
+  return doomed;
+}
+module.exports={DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix};

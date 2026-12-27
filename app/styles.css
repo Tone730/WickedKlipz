@@ -50,3 +50,5 @@
 .update-banner-text small{color:#c3aab2;font-size:11px;line-height:1.5}
 .update-banner-actions{display:flex;gap:9px;flex-shrink:0}
 #updateBtn.has-update{color:#ff8fa0;font-weight:850}
+
+.update-pill{cursor:pointer;font:inherit}.update-pill:hover{border-color:#a33;color:#e8d9e0}.update-pill.has-update{border-color:#ed344b;color:#fff;background:linear-gradient(#ac142b,#630617);box-shadow:0 0 14px #f5183e66}.update-pill.has-update i{background:#fff}.update-pill:disabled{opacity:.75;cursor:default}.footer-update{border:1px solid #702832!important;border-radius:100px;padding:4px 10px!important}

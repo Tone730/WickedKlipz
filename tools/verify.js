@@ -22,7 +22,7 @@ try {
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
-  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js'];
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js'];
 
 console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
 console.log('Files in ASAR     :', files.length || 'SKIP');
@@ -179,7 +179,7 @@ const librarySearch = /id="clipSearch"/.test(indexSrc) && /id="clipSort"/.test(i
 const stylesSrc = fs.readFileSync(path.join(working, 'styles.css'), 'utf8');
 const favoriteHygiene = /favorite-slot/.test(rendererSrc) && /fav-remove/.test(rendererSrc) && /\.fav-remove/.test(stylesSrc) && /function persistFavorites/.test(rendererSrc);
 const batchVisible = /for\(const c of visibleClips\(\)\)/.test(rendererSrc) && /Select (all|shown)/.test(indexSrc);
-const retentionVisible = /maxClips:Number\(settings\.maxClips\)/.test(mainSrc) && /KEEP \$\{cap\}/.test(rendererSrc) && /\['Retention',d\.maxClips/.test(rendererSrc);
+const retentionVisible = /maxClips:Number\(settings\.maxClips\)/.test(mainSrc) && /KEEPS NEWEST \$\{cap\} CLIPS/.test(rendererSrc) && /\['Retention',d\.maxClips/.test(rendererSrc);
 for (const [label, ok] of [['Library search/sort', librarySearch], ['Favorite hygiene', favoriteHygiene], ['Batch select visible', batchVisible], ['Retention visibility', retentionVisible]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
@@ -405,7 +405,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -468,6 +468,29 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('cancel export wired', /ipcMain\.handle\('cancel-export'/.test(mainSrc) && /cancelExport:/.test(preloadSrc) && /id="cancelExportBtn"/.test(indexSrc));
   check('source tagging wired', /source:\(liveSource/.test(mainSrc) && /c\.source/.test(rendererSrc));
   check('feature research doc present', fs.existsSync(path.join(root,'docs','FEATURE-RESEARCH.md')));
+  // Phase 7: clip visibility, top-bar update pill, cloud sharing (mocked rules).
+  const cloud = require('../app/lib/cloud');
+  check('cloud defaults OFF', u.DEFAULT_SETTINGS.cloudUpload === false);
+  check('cloud toggle string rejected', u.normalizeSettings(u.DEFAULT_SETTINGS, { cloudUpload: 'true' }).cloudUpload === false);
+  check('cloud toggle on accepted', u.normalizeSettings(u.DEFAULT_SETTINGS, { cloudUpload: true }).cloudUpload === true);
+  check('cloud blocked when toggle off', /Cloud sharing is off/.test(cloud.validateCloudUpload({enabled:false,size:1000,name:'a.mkv'})));
+  check('cloud 52MB clip fits', cloud.validateCloudUpload({enabled:true,size:52*1048576,name:'a.mkv'}) === '');
+  check('cloud over 200MB refused plainly', /Discord-compressed/.test(cloud.validateCloudUpload({enabled:true,size:250*1048576,name:'a.mkv'})));
+  check('cloud GIF 20MB cap', /20 MB/.test(cloud.validateCloudUpload({enabled:true,size:25*1048576,name:'a.gif'})));
+  eq('cloud parse good link', cloud.parseCatboxResponse(200,'https://files.catbox.moe/abc123.mkv').url,'https://files.catbox.moe/abc123.mkv');
+  check('cloud parse refusal exact', /HTTP 412/.test(cloud.parseCatboxResponse(412,'Invalid uploader').error));
+  check('cloud parse junk refused', !!cloud.parseCatboxResponse(200,'not a url').error);
+  const parts = cloud.multipartParts('BND','my "clip".mkv');
+  check('cloud multipart shape', parts.head.includes('name="reqtype"') && parts.head.includes('fileupload') && parts.head.includes('filename="my _clip_.mkv"') && parts.tail.includes('--BND--'));
+  check('cloud wired end to end', /ipcMain\.handle\('cloud-upload'/.test(mainSrc) && /cloudUpload:/.test(preloadSrc) && /id="cloudUploadBtn"/.test(indexSrc) && /id="cloudUpload"/.test(indexSrc) && /cloud-cancel/.test(mainSrc));
+  check('cloud privacy labeled', /Anyone with the link can view/.test(indexSrc) && /cannot be deleted/.test(indexSrc));
+  check('recent thumbnails for every clip', /appendChild\(btn\);decorateThumbnail\(media,c\.id\)/.test(rendererSrc) && !/if\(c\.id===selectedId\)decorateThumbnail/.test(rendererSrc));
+  check('new clip auto-selected + announced', /const fresh=\(x\|\|\[\]\)\.find/.test(rendererSrc) && /is in Recent Clips/.test(rendererSrc));
+  check('stop labeled no-save + Save & Stop present', /Stop \(no save\)/.test(rendererSrc) && /id="saveStopBtn"/.test(indexSrc) && /Save &amp; Stop/.test(indexSrc));
+  check('keep limit plain words', /KEEPS NEWEST/.test(rendererSrc) && /50 by default/.test(indexSrc));
+  check('top-bar update pill next to status pill', /id="updatePill"[\s\S]{0,200}id="headerStatus"/.test(indexSrc) && /\$\('updatePill'\)\.onclick=updateAction/.test(rendererSrc));
+  check('update pill state labels', /UP TO DATE/.test(rendererSrc) && /RESTART TO INSTALL/.test(rendererSrc) && /CLICK TO GET IT/.test(rendererSrc));
+
 
 
   // Phase 3: executed reliability tests (child shutdown, orphan sweep planning,

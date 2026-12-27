@@ -5,7 +5,7 @@ const DEFAULT_SETTINGS=Object.freeze({
   // Lighter out-of-the-box replay: 720p/30 uses a fraction of the CPU of 1080p/60.
   // The Max Quality preset still switches to native/60 when the PC can afford it.
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
-  shotMode:'region',shotDelay:0,shotCopy:true,shotFormat:'png',shotJpgQuality:90,shotCursor:false,shotMagnifier:false,shotLastRegion:null,shotLabel:'',storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
+  shotMode:'region',shotDelay:0,shotCopy:true,shotFormat:'png',shotJpgQuality:90,shotCursor:false,shotMagnifier:false,shotLastRegion:null,separateAudioTracks:true,gameVolume:100,micVolume:100,gameMuted:false,micMuted:false,shotLabel:'',storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
   notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,startCaptureOnOpen:false,gameMode:false,lowResource:false,autoUpdateCheck:true,cloudUpload:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
@@ -42,7 +42,7 @@ function normalizeSettings(current,patch={}){
   // 0 = keep every clip (unlimited). Otherwise keep the newest N and prune the rest.
   if('maxClips'in patch&&Number.isFinite(asNumber(patch.maxClips)))out.maxClips=Math.min(1000,Math.max(0,Math.floor(asNumber(patch.maxClips))));
   for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
-  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck','cloudUpload','shotCursor','shotMagnifier'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
+  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck','cloudUpload','shotCursor','shotMagnifier','separateAudioTracks','gameMuted','micMuted'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
   // Start-on-open is opt-in (default OFF: the app opens in standby and nothing
   // records until Start is clicked). Migration: the legacy autoStart key is
   // IGNORED wherever it appears — its old default was true, so a stored true
@@ -59,6 +59,7 @@ function normalizeSettings(current,patch={}){
   if('shotFormat'in patch&&['png','jpg'].includes(patch.shotFormat))out.shotFormat=patch.shotFormat;
   if('shotJpgQuality'in patch&&Number.isFinite(asNumber(patch.shotJpgQuality)))out.shotJpgQuality=Math.min(100,Math.max(40,Math.round(asNumber(patch.shotJpgQuality))));
   if('shotLabel'in patch&&typeof patch.shotLabel==='string')out.shotLabel=sanitizeShotLabelText(patch.shotLabel);
+  for(const k of ['gameVolume','micVolume'])if(k in patch&&Number.isFinite(asNumber(patch[k])))out[k]=Math.max(0,Math.min(150,Math.round(asNumber(patch[k]))));
   if('audioMode'in patch&&['none','system','mic','both'].includes(patch.audioMode))out.audioMode=patch.audioMode;
   if('audioDeviceId'in patch&&typeof patch.audioDeviceId==='string'&&patch.audioDeviceId.length<512)out.audioDeviceId=patch.audioDeviceId;
   if('captureMode'in patch&&['desktop','game'].includes(patch.captureMode))out.captureMode=patch.captureMode;
@@ -74,6 +75,9 @@ function normalizeSettings(current,patch={}){
   if(typeof out.autoUpdateCheck!=='boolean')out.autoUpdateCheck=true;
   if(!['region','freeform','full','window'].includes(out.shotMode))out.shotMode='region';
   if(typeof out.shotMagnifier!=='boolean')out.shotMagnifier=false;
+  if(typeof out.separateAudioTracks!=='boolean')out.separateAudioTracks=true;
+  for(const k of ['gameVolume','micVolume']){const n=asNumber(out[k]);out[k]=Number.isFinite(n)?Math.max(0,Math.min(150,Math.round(n))):100}
+  for(const k of ['gameMuted','micMuted'])if(typeof out[k]!=='boolean')out[k]=false;
   out.shotLastRegion=sanitizeLastRegionSetting(out.shotLastRegion);
   if(![0,3,5,10].includes(asNumber(out.shotDelay)))out.shotDelay=0;else out.shotDelay=asNumber(out.shotDelay);
   if(typeof out.shotCopy!=='boolean')out.shotCopy=true;

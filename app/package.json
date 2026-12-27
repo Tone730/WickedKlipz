@@ -1,6 +1,6 @@
 {
   "name": "wicked-clips",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "private": true,
   "description": "Wicked Clips — standalone Windows recording and replay, auto-start instant replay, fully independent side panel and Discord MP4 export",
   "author": "Wicked Development",

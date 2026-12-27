@@ -66,3 +66,8 @@
 #downloadVersions{display:flex;flex-direction:column;gap:4px;margin:8px 0}
 .download-row{display:flex;justify-content:space-between;font-size:11px;color:#c9bfc6;border:1px solid #30252b;border-radius:8px;padding:6px 10px;background:#171419}
 .download-row b{color:#fff}
+.mix-row{display:flex;align-items:center;gap:10px;margin:6px 0;font-size:11px;font-weight:700}
+.mix-row span{min-width:64px}
+.mix-row input[type=range]{flex:1;accent-color:var(--red)}
+.mix-row b{min-width:44px;text-align:right}
+.mix-mute{display:flex;align-items:center;gap:5px;font-weight:600;color:#c9bfc6}

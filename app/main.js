@@ -30,6 +30,7 @@ const fs=require('node:fs'),https=require('node:https'),path=require('node:path'
 const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix,sanitizeClipLabel,sanitizeClipTags}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {createDownloadCounter}=require('./lib/downloads');
+const {captureAudioArgs,parseAudioStreams,exportAudioPlan,sanitizeMix,mixIsDefault}=require('./lib/audio-tracks');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart,shouldStartCaptureOnOpen,createRestartBudget,createNoticeThrottle}=require('./lib/reliability');
 const {sanitizeAudioDevices,planAudioRecovery,nativeAudioBitrate}=require('./lib/audio-helper');
@@ -696,11 +697,10 @@ async function recordStart(container='webm'){
   const inputFormat=container==='mp4'?'mp4':container==='matroska'?'matroska':'webm';
   const args=['-hide_banner','-loglevel','warning','-fflags','+genpts','-f',inputFormat,'-i','pipe:0'];
   if(useNative){args.push('-thread_queue_size','128','-f','f32le','-ar','48000','-ac','2','-i','pipe:3')}
-  if(useNative&&settings.audioMode==='both')args.push('-filter_complex','[0:a:0][1:a:0]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]','-map','0:v:0','-map','[aout]');
-  else if(useNative)args.push('-map','0:v:0','-map','1:a:0');
-  else args.push('-map','0:v:0','-map','0:a?');
-  args.push('-c:v','copy','-c:a',useNative?'libopus':'copy');
-  if(useNative)args.push('-b:a',nativeAudioBitrate(settings.lowResource));
+  // Separate tracks (default ON, Settings toggle): Mix + Game + Microphone
+  // preserved in the clip so export sliders can remix later. See lib/audio-tracks.
+  args.push(...captureAudioArgs({useNative,audioMode:settings.audioMode,
+    separate:settings.separateAudioTracks!==false,lowResource:settings.lowResource}));
   args.push('-f','segment','-segment_time','2','-reset_timestamps','1','-segment_format','matroska',path.join(dir,'seg_%09d.mkv'));
   const child=registerChild(spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true}));
   const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,audioRecoveries:0,audioSilenceTimer:null,audioDeviceUsed:useNative?(settings.audioDeviceId||'default'):'',bytesDropped:0,overloaded:false,container,audioPipeDead:false,audioPipeError:null,stdinPipeDead:false,stdinPipeError:null};engine=ctx;ctx.audioPipeError=e=>onAudioPipeDead(ctx,e);ctx.stdinPipeError=e=>{if(!ctx.stopping)console.warn('Chunk write failed:',error(e))};lastAudioDevice=ctx.audioDeviceUsed;
@@ -1054,24 +1054,47 @@ function exportInput(clip,trim,accurate){
   if(!trim)return ['-i',clip.path];
   return accurate?['-i',clip.path,'-ss',String(trim.start),'-t',String(trim.duration)]:['-ss',String(trim.start),'-t',String(trim.duration),'-i',clip.path];
 }
-async function runDiscordMp4(clip,mb,trim,accurate,caption){
+const audioTrackCache=new Map();
+async function clipAudioStreams(clip){
+  try{
+    const st=fs.statSync(clip.path),key=clip.path+'|'+st.size+'|'+Math.round(st.mtimeMs);
+    if(audioTrackCache.has(key))return audioTrackCache.get(key);
+    let text='';
+    try{text=await ffmpeg(['-i',clip.path],{timeoutMs:30000})}catch(e){text=error(e)}
+    const streams=parseAudioStreams(text);
+    if(audioTrackCache.size>64)audioTrackCache.clear();
+    audioTrackCache.set(key,streams);
+    return streams;
+  }catch{return []}
+}
+// Export remix plan from the preserved Game/Microphone tracks. Null means
+// the plain first-track (Mix) map is already correct.
+async function exportMixPlan(clip,mixInput){
+  const mix=sanitizeMix(mixInput,settings);
+  if(mixIsDefault(mix))return null;
+  return exportAudioPlan(await clipAudioStreams(clip),mix);
+}
+async function runDiscordMp4(clip,mb,trim,accurate,caption,mixInput){
   const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,mb);
   if(o.feasible===false)notice('Export target is very tight',`A ${fmt(dur)} clip may not fit ${mb} MB even at minimum quality. Trim it or raise the limit if this fails.`,false);
   const out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_discord.mp4'));
+  const plan=await exportMixPlan(clip,mixInput);
   try{return await encodeToTarget({clip,dur,o,out,kind:'discord',label:'Compressing Discord MP4…',build:(enc,kbps)=>[
-    '-y',...exportInput(clip,trimmed,accurate),'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`+(caption?`,drawtext=fontfile='C\\:/Windows/Fonts/arial.ttf':text='${String(caption).replace(/\\/g,'\\\\').replace(/:/g,'\\:').replace(/'/g,"\\'").replace(/%/g,'%%')}':fontsize=42:fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h-text_h-36`:''),'-r',String(o.fps),
+    '-y',...exportInput(clip,trimmed,accurate),...(plan?['-filter_complex',plan.filter,'-map','0:v:0','-map',plan.label]:['-map','0:v:0','-map','0:a?']),'-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`+(caption?`,drawtext=fontfile='C\\:/Windows/Fonts/arial.ttf':text='${String(caption).replace(/\\/g,'\\\\').replace(/:/g,'\\:').replace(/'/g,"\\'").replace(/%/g,'%%')}':fontsize=42:fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h-text_h-36`:''),'-r',String(o.fps),
     ...codecArgs(enc,kbps),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out
   ]})}
   catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Discord export failed: '+error(e))}
 }
-async function runVertical(clip,mb,trim,accurate){
+async function runVertical(clip,mb,trim,accurate,mixInput){
   const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,mb);
   const out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_vertical.mp4'));
   // Crisp foreground over a blurred fill — avoids black bars and keeps the full frame's context.
   const vw=settings.lowResource?720:1080,vh=settings.lowResource?1280:1920;
-  const filter=`[0:v]scale=${vw}:${vh}:force_original_aspect_ratio=increase,crop=${vw}:${vh},setsar=1[bg];[0:v]scale=${vw}:${vh}:force_original_aspect_ratio=decrease,setsar=1[fg];[bg]gblur=sigma=18[blur];[blur][fg]overlay=(W-w)/2:(H-h)/2[v]`;
+  const vfilter=`[0:v]scale=${vw}:${vh}:force_original_aspect_ratio=increase,crop=${vw}:${vh},setsar=1[bg];[0:v]scale=${vw}:${vh}:force_original_aspect_ratio=decrease,setsar=1[fg];[bg]gblur=sigma=18[blur];[blur][fg]overlay=(W-w)/2:(H-h)/2[v]`;
+  const plan=await exportMixPlan(clip,mixInput);
+  const filter=plan?vfilter+';'+plan.filter:vfilter;
   try{return await encodeToTarget({clip,dur,o,out,kind:'vertical',label:'Rendering 9:16 vertical video…',build:(enc,kbps)=>[
-    '-y',...exportInput(clip,trimmed,accurate),'-filter_complex',filter,'-map','[v]','-map','0:a?','-r',String(o.fps),
+    '-y',...exportInput(clip,trimmed,accurate),'-filter_complex',filter,'-map','[v]','-map',plan?plan.label:'0:a?','-r',String(o.fps),
     ...codecArgs(enc,kbps),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out
   ]})}
   catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Vertical export failed: '+error(e))}
@@ -1098,8 +1121,8 @@ function runExport(clip,target,trim,opts={}){
   const task=async()=>{processing=true;activeClipPaths.add(clip.path);update();
     try{const format=opts.format||'mp4';
       if(format==='gif')return await runGif(clip,trim);
-      if(format==='vertical')return await runVertical(clip,target,trim,opts.accurate);
-      return await runDiscordMp4(clip,target,trim,opts.accurate,sanitizeClipLabel(opts.caption));
+      if(format==='vertical')return await runVertical(clip,target,trim,opts.accurate,opts.mix);
+      return await runDiscordMp4(clip,target,trim,opts.accurate,sanitizeClipLabel(opts.caption),opts.mix);
     }finally{processing=false;activeClipPaths.delete(clip.path);update();if(!batching)enforceRetention().catch(()=>{})}};
   return task()
 }
@@ -1294,7 +1317,7 @@ ipcMain.on('capture-ready',ev=>{
 });
 ipcMain.handle('cloud-upload',(_e,id,format)=>runCloudUpload(id,format==='discord'?'discord':'original'));
 ipcMain.handle('cloud-cancel',()=>{if(!activeCloudUpload)return false;activeCloudUpload.destroy(Error('Upload cancelled. Your clip is untouched.'));return true});
-ipcMain.handle('share-discord',async(_e,id,caption)=>{const clip=safeClip(id);if(clip.kind==='still')return shareDiscordStill(clip);const cap=sanitizeClipLabel(caption);if(!cap&&clip.kind==='discord'&&fitsDiscordFree(clip.size))return {...clip,shareLabel:discordReadyLabel(clip.size)};shareQualityPass=true;let out;try{out=await runExport(clip,DISCORD_TARGET_MB,null,{format:'mp4',caption:cap})}finally{shareQualityPass=false}if(!fitsDiscordFree(out.size))throw Error('Discord-ready file came out '+human(out.size)+', over the safe limit. It was not handed to you as Discord-ready — trim the clip and try again.');return {...out,shareLabel:discordReadyLabel(out.size)}});
+ipcMain.handle('share-discord',async(_e,id,caption,mixInput)=>{const clip=safeClip(id);if(clip.kind==='still')return shareDiscordStill(clip);const cap=sanitizeClipLabel(caption);const mix=sanitizeMix(mixInput,settings);if(!cap&&mixIsDefault(mix)&&clip.kind==='discord'&&fitsDiscordFree(clip.size))return {...clip,shareLabel:discordReadyLabel(clip.size)};shareQualityPass=true;let out;try{out=await runExport(clip,DISCORD_TARGET_MB,null,{format:'mp4',caption:cap,mix})}finally{shareQualityPass=false}if(!fitsDiscordFree(out.size))throw Error('Discord-ready file came out '+human(out.size)+', over the safe limit. It was not handed to you as Discord-ready — trim the clip and try again.');return {...out,shareLabel:discordReadyLabel(out.size)}});
 ipcMain.handle('share-zip',async(_e,id)=>{const clip=safeClip(id);const data=await fs.promises.readFile(clip.path);const zipName=(sanitizeClipLabel(clip.label)||path.parse(clip.name).name)+'.zip';const zip=zipStored(clip.name,data);const parts=splitParts(zip,DISCORD_TARGET_BYTES);const dir=path.join(outputDir(),'Share');await fs.promises.mkdir(dir,{recursive:true});const files=[];for(let i=0;i<parts.length;i++){const name=partName(zipName,i,parts.length);const dest=unique(path.join(dir,name));await fs.promises.writeFile(dest,parts[i]);files.push({name:path.basename(dest),path:dest,size:parts[i].length})}let note='';if(parts.length>1){note=path.join(dir,zipName+'-HOW-TO-REJOIN.txt');await fs.promises.writeFile(note,rejoinNote(zipName,parts.length),'utf8')}notice('Full-quality ZIP ready',parts.length>1?files.length+' parts, each fits Discord free. Send every part.':'One ZIP file, exact original.');return {parts:files,note,totalBytes:zip.length,originalBytes:data.length}});
 ipcMain.handle('set-clip-label',(_e,id,label,tags)=>{const c=safeClip(id);c.label=sanitizeClipLabel(label);c.tags=sanitizeClipTags(tags);write(catalogFile(),clips);send('library',listClips());return {id:c.id,label:c.label,tags:c.tags}});
 ipcMain.handle('copy-clip-file',(_e,id)=>{const c=safeClip(id);try{clipboard.writeBuffer('FileNameW',Buffer.from(c.path+'\0','ucs2'));return {mode:'file',name:c.name,size:c.size}}catch{clipboard.writeText(c.path);return {mode:'path',name:c.name,size:c.size}}});

@@ -52,3 +52,5 @@
 #updateBtn.has-update{color:#ff8fa0;font-weight:850}
 
 .update-pill{cursor:pointer;font:inherit}.update-pill:hover{border-color:#a33;color:#e8d9e0}.update-pill.has-update{border-color:#ed344b;color:#fff;background:linear-gradient(#ac142b,#630617);box-shadow:0 0 14px #f5183e66}.update-pill.has-update i{background:#fff}.update-pill:disabled{opacity:.75;cursor:default}.footer-update{border:1px solid #702832!important;border-radius:100px;padding:4px 10px!important}
+
+.share-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}.share-grid .btn{flex-direction:column;align-items:flex-start;gap:3px;padding:13px;text-align:left}.share-grid .btn small{font-size:9px;font-weight:600;opacity:.75}.share-status{font-size:11px;line-height:1.6;color:#c3aab2;margin:12px 0 0}

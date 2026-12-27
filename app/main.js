@@ -1,12 +1,14 @@
 'use strict';
 const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard,ClipboardItem,nativeImage}=require('electron');
 const fs=require('node:fs'),https=require('node:https'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
-const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix}=require('./lib/clip-utils');
+const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix,sanitizeClipLabel,sanitizeClipTags}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart}=require('./lib/reliability');
 const {sanitizeAudioDevices,planAudioRecovery,nativeAudioBitrate}=require('./lib/audio-helper');
 const {CATBOX_ENDPOINT,validateCloudUpload,parseCatboxResponse,multipartParts}=require('./lib/cloud');
+const {DISCORD_TARGET_MB,DISCORD_TARGET_BYTES,fitsDiscordFree,nextRetryKbps,discordReadyLabel}=require('./lib/share');
+const {zipStored,splitParts,partName,rejoinNote}=require('./lib/zip');
 app.setAppUserModelId('com.wickeddevelopment.clips');
 // Last-resort guards: log unexpected errors and keep the app alive instead of crashing.
 // The capture worker has its own render-process-gone recovery; this catches everything else.
@@ -611,13 +613,13 @@ function sanitizeCatalog(raw){
       size:Number.isFinite(+c.size)?Math.max(0,+c.size):0,created:Number.isFinite(+c.created)?+c.created:0,
       duration:Number.isFinite(+c.duration)?Math.max(0,+c.duration):0,
       kind:['original','discord','vertical','gif','still','raw'].includes(c.kind)?c.kind:'original',
-      markers:Array.isArray(c.markers)?c.markers.filter(m=>m&&Number.isFinite(+m.seconds)).slice(0,60).map(m=>({seconds:+m.seconds,label:String(m.label||'Bookmark').slice(0,40)})):[],source:typeof c.source==='string'?c.source.slice(0,120):''});
+      markers:Array.isArray(c.markers)?c.markers.filter(m=>m&&Number.isFinite(+m.seconds)).slice(0,60).map(m=>({seconds:+m.seconds,label:String(m.label||'Bookmark').slice(0,40)})):[],source:typeof c.source==='string'?c.source.slice(0,120):'',label:sanitizeClipLabel(c.label),tags:sanitizeClipTags(c.tags),cloudUrl:typeof c.cloudUrl==='string'?c.cloudUrl.slice(0,300):''});
   }
   return out;
 }
 function catalog(item){clips.unshift(item);write(catalogFile(),clips);send('library',listClips());return item}
 
-function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers,source,cloudUrl})=>({id,name,size,created,duration,kind,markers:markers||[],source:source||'',cloudUrl:cloudUrl||''}))}
+function listClips(){clips=clips.filter(c=>fs.existsSync(c.path));return clips.map(({id,name,size,created,duration,kind,markers,source,cloudUrl,label,tags})=>({id,name,size,created,duration,kind,markers:markers||[],source:source||'',cloudUrl:cloudUrl||'',label:label||'',tags:tags||[]}))}
 function safeClip(id){const c=clips.find(x=>x.id===String(id));if(!c||!fs.existsSync(c.path))throw Error('Clip file is missing. Refresh your clip library.');return c}
 
 // Recently Deleted: trashing a saved clip moves its file into a hidden subfolder and keeps
@@ -649,7 +651,7 @@ async function trashClip(id){const c=safeClip(id);if(activeClipPaths.has(c.path)
   // Keep the full clip record in the bin. Restoring used to rebuild only name/path/size,
   // which silently dropped duration, kind and every bookmark marker on the clip.
   const entry={id:String(c.id),name:c.name,path:dest,originalPath:c.path,deletedAt:Date.now(),size:(await fs.promises.stat(dest)).size,
-    created:+c.created||Date.now(),duration:+c.duration||0,kind:c.kind||'original',markers:Array.isArray(c.markers)?c.markers:[],source:c.source||''};
+    created:+c.created||Date.now(),duration:+c.duration||0,kind:c.kind||'original',markers:Array.isArray(c.markers)?c.markers:[],source:c.source||'',label:c.label||'',tags:c.tags||[],cloudUrl:c.cloudUrl||''};
   trash.unshift(entry);clips=clips.filter(x=>x!==c);saveTrash();write(catalogFile(),clips);send('library',listClips());send('trash',trashSnapshot());
   // Favorites live in renderer localStorage, keyed by clip id. Keeping the same id in the
   // bin means a restored clip keeps its favorite state; the renderer prunes stale ids itself.
@@ -669,7 +671,7 @@ async function restoreClip(id){loadTrash();const i=trash.findIndex(t=>String(t.i
   // survive the trash to restore round trip exactly.
   clips.unshift({id:String(entry.id||Date.now()),name:path.basename(dest),path:dest,size:(await fs.promises.stat(dest)).size,
     created:+entry.created||Date.now(),duration:+entry.duration||0,kind:entry.kind||(dest.endsWith('.mp4')?'discord':'raw'),
-    markers:Array.isArray(entry.markers)?entry.markers:[],source:entry.source||''});
+    markers:Array.isArray(entry.markers)?entry.markers:[],source:entry.source||'',label:entry.label||'',tags:entry.tags||[],cloudUrl:entry.cloudUrl||''});
   write(catalogFile(),clips);send('library',listClips());send('trash',trashSnapshot());
   return {clip:clips[0],trash:trashSnapshot()}}finally{movingClipIds.delete(String(id))}}
 async function purgeTrash(id){loadTrash();const i=id?trash.findIndex(t=>String(t.id)===String(id)):0;
@@ -841,10 +843,10 @@ function preferredEncoder(){
 }
 // AMF's rate control overshoots the requested bitrate by ~20%; pre-scale it so a single pass
 // lands at the intended size (and keeps the quality budget). Other encoders track the target.
-function codecArgs(enc,kbps){const tuned=enc==='h264_amf'?Math.floor(kbps*0.82):kbps;const rate=['-b:v',`${tuned}k`,'-maxrate',`${Math.round(tuned*1.07)}k`,'-bufsize',`${tuned*2}k`];return enc==='libx264'?['-c:v','libx264','-preset',settings.lowResource?'superfast':'veryfast','-threads',settings.lowResource?'1':'2',...rate]:['-c:v',enc,...rate]}
+function codecArgs(enc,kbps){const tuned=enc==='h264_amf'?Math.floor(kbps*0.82):kbps;const rate=['-b:v',`${tuned}k`,'-maxrate',`${Math.round(tuned*1.07)}k`,'-bufsize',`${tuned*2}k`];return enc==='libx264'?['-c:v','libx264','-preset',settings.lowResource?'superfast':(shareQualityPass?'slow':'veryfast'),'-threads',settings.lowResource?'1':'2',...rate]:['-c:v',enc,...rate]}
 // Shared encode loop: pick one working encoder, honour the attachment-size target,
 // and fall back to software automatically. Used by every video export format.
-let lastProgressAt=0,lastProgressValue=-1;
+let lastProgressAt=0,lastProgressValue=-1,shareQualityPass=false;
 function sendProgress(value,label){const now=Date.now();if(value<100&&value===lastProgressValue&&now-lastProgressAt<500)return;if(value<100&&now-lastProgressAt<200)return;lastProgressAt=now;lastProgressValue=value;send('progress',{value,label})}
 async function encodeToTarget({clip,dur,o,out,kind,label,build}){
   const chosen=await preferredEncoder(),encoders=chosen==='libx264'?['libx264']:[chosen,'libx264'];
@@ -858,13 +860,13 @@ async function encodeToTarget({clip,dur,o,out,kind,label,build}){
     if(!done)throw lastErr||Error('No video encoder succeeded');
     const size=fs.statSync(out).size;
     if(size<=o.targetBytes){
-      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:await durationOf(out)||dur,kind});
+      const st=fs.statSync(out),item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:st.size,created:Date.now(),duration:await durationOf(out)||dur,kind,label:clip.label||'',tags:clip.tags||[],source:clip.source||''});
       send('progress',{value:100,label:kind==='vertical'?'Vertical video is ready':'MP4 is ready'});
       notice(kind==='vertical'?'Vertical video ready':'Discord MP4 ready',`${human(st.size)} • ${fmt(item.duration)}`);return item;
     }
     // Correct proportionally to the measured overshoot instead of a fixed step. This keeps
     // more of the attachment budget (better quality) and adapts to any encoder's rate control.
-    kbps=Math.max(75,Math.floor(kbps*Math.min(0.95,Math.max(0.5,(o.targetBytes*0.92)/size))));
+    kbps=nextRetryKbps(kbps,size,o.targetBytes);
     send('progress',{value:0,label:'Reducing bitrate to meet attachment limit…'});
   }
   throw Error(`Export exceeds ${Math.round(o.targetBytes/1048576)} MB even after compression; select a larger limit or shorten the clip.`)
@@ -874,12 +876,12 @@ function exportInput(clip,trim,accurate){
   if(!trim)return ['-i',clip.path];
   return accurate?['-i',clip.path,'-ss',String(trim.start),'-t',String(trim.duration)]:['-ss',String(trim.start),'-t',String(trim.duration),'-i',clip.path];
 }
-async function runDiscordMp4(clip,mb,trim,accurate){
+async function runDiscordMp4(clip,mb,trim,accurate,caption){
   const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),dur=trimmed?trimmed.duration:(clip.duration||60),o=estimateOutput(dur,mb);
   if(o.feasible===false)notice('Export target is very tight',`A ${fmt(dur)} clip may not fit ${mb} MB even at minimum quality. Trim it or raise the limit if this fails.`,false);
   const out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+'_discord.mp4'));
   try{return await encodeToTarget({clip,dur,o,out,kind:'discord',label:'Compressing Discord MP4…',build:(enc,kbps)=>[
-    '-y',...exportInput(clip,trimmed,accurate),'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`,'-r',String(o.fps),
+    '-y',...exportInput(clip,trimmed,accurate),'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`+(caption?`,drawtext=fontfile='C\\:/Windows/Fonts/arial.ttf':text='${String(caption).replace(/\\/g,'\\\\').replace(/:/g,'\\:').replace(/'/g,"\\'").replace(/%/g,'%%')}':fontsize=42:fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h-text_h-36`:''),'-r',String(o.fps),
     ...codecArgs(enc,kbps),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out
   ]})}
   catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Discord export failed: '+error(e))}
@@ -919,7 +921,7 @@ function runExport(clip,target,trim,opts={}){
     try{const format=opts.format||'mp4';
       if(format==='gif')return await runGif(clip,trim);
       if(format==='vertical')return await runVertical(clip,target,trim,opts.accurate);
-      return await runDiscordMp4(clip,target,trim,opts.accurate);
+      return await runDiscordMp4(clip,target,trim,opts.accurate,sanitizeClipLabel(opts.caption));
     }finally{processing=false;activeClipPaths.delete(clip.path);update();if(!batching)enforceRetention().catch(()=>{})}};
   return task()
 }
@@ -987,7 +989,7 @@ async function runCloudUpload(id,format){
   if(!settings.cloudUpload)throw Error(validateCloudUpload({enabled:false}));
   if(format==='discord'&&clip.kind!=='discord'&&clip.kind!=='still'){
     sendProgress(0,'Compressing Discord version for upload…');
-    clip=await runExport(clip,settings.discordMB,null,{format:'mp4'});
+    clip=await runExport(clip,DISCORD_TARGET_MB,null,{format:'mp4'});
   }
   const st=fs.statSync(clip.path);
   const problem=validateCloudUpload({enabled:true,size:st.size,name:clip.name});
@@ -1106,6 +1108,10 @@ ipcMain.on('capture-ready',ev=>{
 });
 ipcMain.handle('cloud-upload',(_e,id,format)=>runCloudUpload(id,format==='discord'?'discord':'original'));
 ipcMain.handle('cloud-cancel',()=>{if(!activeCloudUpload)return false;activeCloudUpload.destroy(Error('Upload cancelled. Your clip is untouched.'));return true});
+ipcMain.handle('share-discord',async(_e,id,caption)=>{const clip=safeClip(id);const cap=sanitizeClipLabel(caption);if(!cap&&clip.kind==='discord'&&fitsDiscordFree(clip.size))return {...clip,shareLabel:discordReadyLabel(clip.size)};shareQualityPass=true;let out;try{out=await runExport(clip,DISCORD_TARGET_MB,null,{format:'mp4',caption:cap})}finally{shareQualityPass=false}if(!fitsDiscordFree(out.size))throw Error('Discord-ready file came out '+human(out.size)+', over the safe limit. It was not handed to you as Discord-ready — trim the clip and try again.');return {...out,shareLabel:discordReadyLabel(out.size)}});
+ipcMain.handle('share-zip',async(_e,id)=>{const clip=safeClip(id);const data=await fs.promises.readFile(clip.path);const zipName=(sanitizeClipLabel(clip.label)||path.parse(clip.name).name)+'.zip';const zip=zipStored(clip.name,data);const parts=splitParts(zip,DISCORD_TARGET_BYTES);const dir=path.join(outputDir(),'Share');await fs.promises.mkdir(dir,{recursive:true});const files=[];for(let i=0;i<parts.length;i++){const name=partName(zipName,i,parts.length);const dest=unique(path.join(dir,name));await fs.promises.writeFile(dest,parts[i]);files.push({name:path.basename(dest),path:dest,size:parts[i].length})}let note='';if(parts.length>1){note=path.join(dir,zipName+'-HOW-TO-REJOIN.txt');await fs.promises.writeFile(note,rejoinNote(zipName,parts.length),'utf8')}notice('Full-quality ZIP ready',parts.length>1?files.length+' parts, each fits Discord free. Send every part.':'One ZIP file, exact original.');return {parts:files,note,totalBytes:zip.length,originalBytes:data.length}});
+ipcMain.handle('set-clip-label',(_e,id,label,tags)=>{const c=safeClip(id);c.label=sanitizeClipLabel(label);c.tags=sanitizeClipTags(tags);write(catalogFile(),clips);send('library',listClips());return {id:c.id,label:c.label,tags:c.tags}});
+ipcMain.handle('copy-clip-file',(_e,id)=>{const c=safeClip(id);try{clipboard.writeBuffer('FileNameW',Buffer.from(c.path+'\0','ucs2'));return {mode:'file',name:c.name,size:c.size}}catch{clipboard.writeText(c.path);return {mode:'path',name:c.name,size:c.size}}});
 ipcMain.handle('cancel-export',()=>{if(!processing)return false;let killed=0;for(const cmd of activeFfmpeg){try{cmd.kill();killed++}catch{}}if(killed)notice('Export cancelled','The export was stopped. Your original clip is untouched.',false);return killed>0});
 ipcMain.handle('diagnostics',()=>diagnostics());
 ipcMain.handle('test-export',()=>testExport());

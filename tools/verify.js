@@ -22,7 +22,7 @@ try {
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
-  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js'];
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js', 'lib/share.js', 'lib/zip.js'];
 
 console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
 console.log('Files in ASAR     :', files.length || 'SKIP');
@@ -405,7 +405,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','app/lib/share.js','app/lib/zip.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -484,6 +484,38 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('cloud multipart shape', parts.head.includes('name="reqtype"') && parts.head.includes('fileupload') && parts.head.includes('filename="my _clip_.mkv"') && parts.tail.includes('--BND--'));
   check('cloud wired end to end', /ipcMain\.handle\('cloud-upload'/.test(mainSrc) && /cloudUpload:/.test(preloadSrc) && /id="cloudUploadBtn"/.test(indexSrc) && /id="cloudUpload"/.test(indexSrc) && /cloud-cancel/.test(mainSrc));
   check('cloud privacy labeled', /Anyone with the link can view/.test(indexSrc) && /cannot be deleted/.test(indexSrc));
+
+  // Phase 8: Discord share/compress (free limit 20 MB since Aug 2026, target 19).
+  const share = require('../app/lib/share');
+  check('discord free limit is 20MB target 19', share.DISCORD_FREE_LIMIT_MB === 20 && share.DISCORD_TARGET_MB === 19 && share.DISCORD_TARGET_BYTES < 20000000);
+  check('discord default size is free-safe', u.DEFAULT_SETTINGS.discordMB === 19);
+  for (const dur of [15,30,60,120,300]) { const plan = share.planDiscordShare(dur); check('discord plan '+dur+'s fits math', plan.targetBytes === share.DISCORD_TARGET_BYTES && plan.videoKbps >= 40 && plan.audioKbps >= 32 && plan.feasible === true); }
+  check('discord 60s keeps watchable bitrate', share.planDiscordShare(60).videoKbps > 2000 && share.planDiscordShare(60).width >= 1280);
+  check('discord 5m steps down resolution/fps', share.planDiscordShare(300).width <= 854 && share.planDiscordShare(300).fps === 30);
+  check('fitsDiscordFree bounds', share.fitsDiscordFree(19*1048576) && !share.fitsDiscordFree(20*1048576) && !share.fitsDiscordFree(0));
+  check('retry lowers proportionally bounded', share.nextRetryKbps(3000, 30*1048576) < 3000 && share.nextRetryKbps(3000, 30*1048576) >= 1500 && share.nextRetryKbps(80, 100*1048576) === 75 && share.nextRetryKbps(3000, 10*1048576) === 3000);
+  check('discord ready label plain', /fits Discord free, no Nitro/.test(share.discordReadyLabel(18*1048576)) && share.discordReadyLabel(30*1048576) === '');
+  check('share labels plain', /Compressing/.test(share.shareStateLabel('compressing')) && /Share link ready/.test(share.shareStateLabel('link')));
+  check('share wired end to end', /ipcMain\.handle\('share-discord'/.test(mainSrc) && /shareDiscord:/.test(preloadSrc) && /id="shareDiscordBtn"/.test(indexSrc) && /id="shareCopyBtn"/.test(indexSrc) && /copy-clip-file/.test(mainSrc));
+  check('share never over-limit claim', /fitsDiscordFree\(out\.size\)/.test(mainSrc) && /DISCORD_TARGET_MB/.test(mainSrc));
+  check('share link respects cloud toggle', /Cloud sharing is off/.test(rendererSrc) && /Get Share Link/.test(indexSrc));
+
+  const zipLib = require('../app/lib/zip'); const crypto = require('node:crypto');
+  const fixture = crypto.randomBytes(5000); const zipped = zipLib.zipStored('clip.mkv', fixture);
+  const unzipped = zipLib.unzipStored(zipped);
+  check('zip restores exact original', unzipped.name === 'clip.mkv' && unzipped.data.equals(fixture) && unzipped.crc === zipLib.crc32(fixture));
+  check('zip barely shrinks video (honest)', zipped.length > fixture.length);
+  const zipParts = zipLib.splitParts(zipped, 1024); const rejoined = Buffer.concat(zipParts);
+  check('split parts all under limit', zipParts.length > 1 && zipParts.every(x => x.length <= 1024));
+  check('split rejoin byte-identical', rejoined.equals(zipped) && zipLib.unzipStored(rejoined).data.equals(fixture));
+  check('part names ordered', zipLib.partName('a.zip',0,3) === 'a.zip.001' && zipLib.partName('a.zip',2,3) === 'a.zip.003' && zipLib.partName('a.zip',0,1) === 'a.zip');
+  check('rejoin note plain', /7-Zip/.test(zipLib.rejoinNote('a.zip',3)) && /byte-for-byte/.test(zipLib.rejoinNote('a.zip',3)));
+  check('label sanitized', u.sanitizeClipLabel('  Insane\n clutch  ') === 'Insane clutch' && u.sanitizeClipLabel('x'.repeat(100)).length === 80);
+  check('tags sanitized deduped capped', JSON.stringify(u.sanitizeClipTags('Clutch, clutch, #Ace, , clutch')) === JSON.stringify(['Clutch','Ace']));
+  check('label wired end to end', /set-clip-label/.test(mainSrc) && /setClipLabel:/.test(preloadSrc) && /id="clipLabel"/.test(indexSrc) && /id="saveLabelBtn"/.test(indexSrc));
+  check('label survives trash restore', /label:c\.label/.test(mainSrc) && /label:entry\.label/.test(mainSrc));
+  check('zip wired + honest labels', /share-zip/.test(mainSrc) && /id="shareZipBtn"/.test(indexSrc) && /barely shrinks/.test(indexSrc) && /not lossless/.test(indexSrc));
+  check('caption overlay wired', /drawtext/.test(mainSrc) && /id="shareCaption"/.test(indexSrc));
   check('recent thumbnails for every clip', /appendChild\(btn\);decorateThumbnail\(media,c\.id\)/.test(rendererSrc) && !/if\(c\.id===selectedId\)decorateThumbnail/.test(rendererSrc));
   check('new clip auto-selected + announced', /const fresh=\(x\|\|\[\]\)\.find/.test(rendererSrc) && /is in Recent Clips/.test(rendererSrc));
   check('stop labeled no-save + Save & Stop present', /Stop \(no save\)/.test(rendererSrc) && /id="saveStopBtn"/.test(indexSrc) && /Save &amp; Stop/.test(indexSrc));

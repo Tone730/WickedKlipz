@@ -33,15 +33,13 @@ When signing is added, remove that line and configure `publisherName`.
 ## One-time setup (repo owner)
 
 1. **Activate the release workflow.** Create `.github/workflows/release.yml`
-   and paste in the whole contents of `docs/release-workflow.yml`:
+   with the whole contents of `docs/release-workflow.yml`:
    https://github.com/Tone730/WickedKlipz/new/master?filename=.github/workflows/release.yml
-2. **Upload the audio helper once.** `bin/WickedAudio.exe` has no source in
-   this repo (recovered per-device WASAPI helper, see
-   `SOURCE-PROVENANCE.md`), so CI cannot build it. Upload your copy to the
-   `bin/` folder:
-   https://github.com/Tone730/WickedKlipz/upload/master/bin
-   The workflow refuses to publish an installer without it. FFmpeg is staged
-   automatically from the `ffmpeg-static` package — no upload needed.
+
+That is all. **Nobody uploads any binary.** The workflow stages FFmpeg from
+the `ffmpeg-static` package and compiles `bin/WickedAudio.exe` from the
+clean-room source in `native/WickedAudio/` (`tools/build-audio.js`, MSVC on
+the Windows runner), then refuses to publish if either binary is missing.
 
 ## Cutting a release
 

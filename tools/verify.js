@@ -87,6 +87,24 @@ const clipBookmark = /ipcMain.handle\('bookmark-clip'/.test(mainSrc) && /bookmar
 // and the dashboard's DOM toast. Notice events marked quiet must still flow to the library, but
 // no renderer may paint them, otherwise they get baked into saved clips as random overlays.
 const cleanCapture = /function notice\(/.test(mainSrc) && /quiet=!!recording\|\|gameModeActive\(\)/.test(mainSrc) && /send\('notice',\{title,body,quiet\}\)/.test(mainSrc) && /if\(quiet\)return;/.test(mainSrc) && /if\(!x\.quiet\)showToast/.test(rendererSrc) && /if\(!x\.quiet\)inform/.test(overlaySrc);
+const audioHelperFromSource = (() => {
+  const cppPath = path.join(root, 'native', 'WickedAudio', 'WickedAudio.cpp');
+  const buildPath = path.join(root, 'tools', 'build-audio.js');
+  const template = fs.readFileSync(path.join(root, 'docs', 'release-workflow.yml'), 'utf8');
+  const releasing = fs.readFileSync(path.join(root, 'docs', 'RELEASING.md'), 'utf8');
+  if (!fs.existsSync(cppPath) || !fs.existsSync(buildPath)) return false;
+  const cpp = fs.readFileSync(cppPath, 'utf8');
+  const build = fs.readFileSync(buildPath, 'utf8');
+  return /AUDCLNT_STREAMFLAGS_LOOPBACK/.test(cpp)
+    && /EnumAudioEndpoints\(eRender/.test(cpp)
+    && /"capture"/.test(cpp) && /"devices"/.test(cpp)
+    && /48000/.test(cpp)
+    && /vswhere/.test(build) && /vcvars64/.test(build)
+    && /Build WickedAudio helper from source/.test(template)
+    && !/Require WickedAudio helper/.test(template)
+    && !/upload\/master\/bin/.test(releasing)
+    && /Nobody uploads any binary/.test(releasing);
+})();
 for (const [label, ok] of [['Capture watchdog', reliability], ['Health telemetry', health], ['Quality presets', presets], ['Diagnostics panel', diagnostics], ['Bookmarks', bookmarks], ['GIF / vertical export', social], ['Batch export', batchExport], ['Frame-accurate trim', accurate], ['Clip bookmarks', clipBookmark], ['Clean capture UI', cleanCapture]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
@@ -271,7 +289,7 @@ const timeoutRemovesQueued = /pendingCaptureCommands\.indexOf\(command\)/.test(m
 const restartBudgetFailsFast = /if\(!allowRestart\(\)\)\{[\s\S]{0,500}rejectPendingCaptures/.test(mainSrc);
 const windowStateProbe = /action==='isMinimized'/.test(mainSrc) && /action==='isVisible'/.test(mainSrc);
 const overloadConverges = /ctx\.stopping=true;[\s\S]{0,240}dispatchCapture\(\{action:'restart'\}/.test(mainSrc);
-const noSessionOnBadAudio = /const useNative=[\s\S]{0,400}Selected output needs WickedAudio[\s\S]{0,180}const dir=path\.join\(recordDir\(\)/.test(mainSrc);
+const noSessionOnBadAudio = /const useNative=[\s\S]{0,400}Using Windows default output[\s\S]{0,300}const dir=path\.join\(recordDir\(\)/.test(mainSrc) && !/Selected output needs WickedAudio/.test(mainSrc);
 const sideFpsFixed = /for="sideFpsSelect"/.test(overlayHtml) && /id="sideFpsSelect"/.test(overlayHtml) && /sideFpsSelect/.test(overlaySrc) && !/\['sideFps',/.test(overlaySrc);
 const exportRecentFixed = /latestExportClip=latest\|\|null/.test(overlaySrc) && /\$\('exportRecent'\)\.onclick=\(\)=>\{const c=latestExportClip/.test(overlaySrc) && /if\(id===clipId\)\{try\{trim=readTrim\(\)\}/.test(overlaySrc);
 const shotCancelFixed = /function cancel\(\)\{window\.wicked\.cancelScreenshot\(\)\}/.test(shotJs) && /pointercancel/.test(shotJs);
@@ -327,7 +345,8 @@ for (const [label, ok] of [
   ['Renderer IPC catches', rendererIpcCatch], ['Smoke runtime guards', smokeRuntimeGuards],
   ['Unique DOM ids', uniqueDomIds], ['CSP inline styles', cspInlineStyleGone],
   ['Dead code removed', deadCodeGone],
-  ['Dev FFmpeg excluded', ffmpegStaticExcluded], ['OCR unpack tree', ocrUnpackComplete]
+  ['Dev FFmpeg excluded', ffmpegStaticExcluded], ['OCR unpack tree', ocrUnpackComplete],
+  ['Audio helper from source', audioHelperFromSource]
 ]) {
   console.log(label.padEnd(26) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
@@ -336,10 +355,18 @@ for (const [label, ok] of [
 const hasWLogo = /logo-emblem">W</.test(indexSrc) && /rail-crown">WC</.test(indexSrc);
 console.log('W logo            :', hasWLogo ? 'OK' : 'FAIL');
 if (!hasWLogo) process.exitCode = 1;
+if (process.platform === 'win32') {
+  const { spawnSync } = require('node:child_process');
+  const built = spawnSync(process.execPath, [path.join(root, 'tools', 'build-audio.js')],
+    { stdio: 'inherit', windowsHide: true });
+  const ok = built.status === 0 && fs.existsSync(path.join(root, 'bin', 'WickedAudio.exe'));
+  console.log('WickedAudio build   :', ok ? 'OK (compiled from native/WickedAudio/WickedAudio.cpp)' : 'FAIL');
+  if (!ok) process.exitCode = 1;
+}
 const requireBin = process.env.WC_REQUIRE_BIN === '1';
 for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const present = fs.existsSync(path.join(root, 'bin', binName));
-  console.log(('bin/' + binName).padEnd(20) + ':', present ? 'OK' : (requireBin ? 'FAIL (required for packaging)' : 'SKIP (not in repo; needed before npm run dist)'));
+  console.log(('bin/' + binName).padEnd(20) + ':', present ? 'OK' : (requireBin ? 'FAIL (required for packaging)' : 'SKIP (built by CI / npm run build:audio; needed before npm run dist)'));
   if (!present && requireBin) process.exitCode = 1;
 }
 
@@ -353,7 +380,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -537,6 +564,18 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('updater banner + settings wired', /id="updateBannerAction"/.test(indexSrc) && /updateBannerLater/.test(rendererSrc)
     && /wicked-update-dismissed/.test(rendererSrc) && /downloadUpdate\(\)/.test(rendererSrc)
     && /autoUpdateCheck:\$\('autoUpdateCheck'\)\.checked/.test(rendererSrc));
+
+  check('audio fallback never throws on missing helper', !/Selected audio output requires/.test(mainSrc)
+    && /return nativeAudioAvailable\(\)\?'native':'browser'/.test(mainSrc));
+  check('audio helper protocol in source', (() => {
+    const cpp = fs.readFileSync(path.join(root, 'native', 'WickedAudio', 'WickedAudio.cpp'), 'utf8');
+    return /WriteSilence/.test(cpp) && /AUDCLNT_BUFFERFLAGS_SILENT/.test(cpp)
+      && /AUTOCONVERTPCM/.test(cpp) && /JsonEscape/.test(cpp);
+  })());
+  check('release template builds helper, no upload step', (() => {
+    const template = fs.readFileSync(path.join(root, 'docs', 'release-workflow.yml'), 'utf8');
+    return /node tools\/build-audio\.js/.test(template) && !/Upload it once/.test(template);
+  })());
 
   console.log('Unit tests        :', failed ? `FAIL ${failed}/${passed + failed}` : `OK ${passed}/${passed}`);
   if (failed) process.exitCode = 1;

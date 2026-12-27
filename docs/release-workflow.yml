@@ -48,11 +48,12 @@ jobs:
           Copy-Item app/node_modules/ffmpeg-static/ffmpeg.exe bin/ffmpeg.exe -Force
           & bin/ffmpeg.exe -version | Select-Object -First 1
 
-      - name: Require WickedAudio helper
+      - name: Build WickedAudio helper from source
         shell: pwsh
         run: |
+          node tools/build-audio.js
           if (-not (Test-Path bin/WickedAudio.exe) -or (Get-Item bin/WickedAudio.exe).Length -eq 0) {
-            throw "bin/WickedAudio.exe is missing. It has no source in this repo (recovered helper for per-device audio). Upload it once to the bin/ folder on GitHub, then re-run. Refusing to publish an installer without it."
+            throw "bin/WickedAudio.exe was not produced by tools/build-audio.js. Refusing to publish an installer without per-device audio."
           }
 
       - name: Verify (binaries required)

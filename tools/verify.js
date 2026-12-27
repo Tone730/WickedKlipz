@@ -179,7 +179,7 @@ const librarySearch = /id="clipSearch"/.test(indexSrc) && /id="clipSort"/.test(i
 const stylesSrc = fs.readFileSync(path.join(working, 'styles.css'), 'utf8');
 const favoriteHygiene = /favorite-slot/.test(rendererSrc) && /fav-remove/.test(rendererSrc) && /\.fav-remove/.test(stylesSrc) && /function persistFavorites/.test(rendererSrc);
 const batchVisible = /for\(const c of visibleClips\(\)\)/.test(rendererSrc) && /Select (all|shown)/.test(indexSrc);
-const retentionVisible = /maxClips:Number\(settings\.maxClips\)/.test(mainSrc) && /KEEP \$\{cap\}/.test(rendererSrc) && /\['Retention',d\.maxClips/.test(rendererSrc);
+const retentionVisible = /maxClips:Number\(settings\.maxClips\)/.test(mainSrc) && /KEEPS NEWEST \$\{cap\} CLIPS/.test(rendererSrc) && /\['Retention',d\.maxClips/.test(rendererSrc);
 for (const [label, ok] of [['Library search/sort', librarySearch], ['Favorite hygiene', favoriteHygiene], ['Batch select visible', batchVisible], ['Retention visibility', retentionVisible]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;

@@ -1,7 +1,7 @@
 'use strict';
 const DURATIONS=Object.freeze([15,30,60,120,300]);
 const DEFAULT_SETTINGS=Object.freeze({
-  duration:60,discordMB:24,clipHotkey:'CommandOrControl+Shift+S',durationHotkey:'CommandOrControl+Shift+D',bufferHotkey:'CommandOrControl+Shift+R',overlayHotkey:'Alt+Z',bookmarkHotkey:'CommandOrControl+Shift+B',screenshotHotkey:'Super+Shift+S',screenshotFallbackHotkey:'Control+Shift+Alt+S',gameModeHotkey:'Control+Shift+Alt+G',
+  duration:60,discordMB:19,clipHotkey:'CommandOrControl+Shift+S',durationHotkey:'CommandOrControl+Shift+D',bufferHotkey:'CommandOrControl+Shift+R',overlayHotkey:'Alt+Z',bookmarkHotkey:'CommandOrControl+Shift+B',screenshotHotkey:'Super+Shift+S',screenshotFallbackHotkey:'Control+Shift+Alt+S',gameModeHotkey:'Control+Shift+Alt+G',
   // Lighter out-of-the-box replay: 720p/30 uses a fraction of the CPU of 1080p/60.
   // The Max Quality preset still switches to native/60 when the PC can afford it.
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
@@ -50,7 +50,7 @@ function normalizeSettings(current,patch={}){
 }
 function fmt(s){s=Number.isFinite(+s)?Math.max(0,Math.round(+s)):0;return s>=60?`${Math.floor(s/60)}m${s%60?' '+s%60+'s':''}`:`${s}s`}
 function human(bytes){const b=Number.isFinite(+bytes)?Math.max(0,+bytes):0;return (b/1048576).toFixed(1)+' MB'}
-function estimateOutput(sec,targetMB){const duration=Math.max(1,+sec||1),bytes=Math.max(8,Math.min(500,+targetMB||24))*1048576;const totalKbps=Math.floor(bytes*8*0.84/duration/1000);const audioKbps=totalKbps<250?32:totalKbps<400?48:totalKbps<750?64:96;const videoKbps=Math.max(40,totalKbps-audioKbps);const feasible=(videoKbps+audioKbps)<=totalKbps+1;const width=videoKbps<380?640:videoKbps<800?854:videoKbps<1500?960:videoKbps<3400?1280:1920;return {targetBytes:bytes,videoKbps,audioKbps,width,fps:videoKbps<1250?30:60,feasible,minBytes:Math.ceil((videoKbps+audioKbps)*1000*duration/8/0.84)}}
+function estimateOutput(sec,targetMB){const duration=Math.max(1,+sec||1),bytes=Math.max(8,Math.min(500,+targetMB||19))*1048576;const totalKbps=Math.floor(bytes*8*0.84/duration/1000);const audioKbps=totalKbps<250?32:totalKbps<400?48:totalKbps<750?64:96;const videoKbps=Math.max(40,totalKbps-audioKbps);const feasible=(videoKbps+audioKbps)<=totalKbps+1;const width=videoKbps<380?640:videoKbps<800?854:videoKbps<1500?960:videoKbps<3400?1280:1920;return {targetBytes:bytes,videoKbps,audioKbps,width,fps:videoKbps<1250?30:60,feasible,minBytes:Math.ceil((videoKbps+audioKbps)*1000*duration/8/0.84)}}
 function normalizeTrim(duration,start,end){const total=Number(duration);if(!Number.isFinite(total)||total<=0)return null;let a=Number(start),b=Number(end);if(!Number.isFinite(a))a=0;if(!Number.isFinite(b))b=total;a=Math.max(0,Math.min(a,total));b=Math.max(0,Math.min(b,total));if(b-a<0.5)return null;return {start:+a.toFixed(2),end:+b.toFixed(2),duration:+(b-a).toFixed(2)}}
 // Newest-first by creation time; a limit of 0 means keep everything. Pure so it can
 // be unit-tested without touching the filesystem.
@@ -74,4 +74,6 @@ function clipsToPruneBytes(clips,capBytes){
   }
   return doomed;
 }
-module.exports={DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix};
+function sanitizeClipLabel(s){return String(s||'').replace(/[\x00-\x1f\x7f]/g,'').replace(/\s+/g,' ').trim().slice(0,80)}
+function sanitizeClipTags(v){const raw=Array.isArray(v)?v:String(v||'').split(',');const out=[];for(const t of raw){const clean=String(t||'').replace(/[#\x00-\x1f\x7f]/g,'').replace(/\s+/g,' ').trim().slice(0,24);if(clean&&!out.some(x=>x.toLowerCase()===clean.toLowerCase()))out.push(clean);if(out.length>=8)break}return out}
+module.exports={sanitizeClipLabel,sanitizeClipTags,DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix};

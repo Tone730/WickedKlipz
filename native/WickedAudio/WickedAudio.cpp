@@ -13,7 +13,10 @@
 //       until killed or stdout breaks. Silence is emitted on a steady clock
 //       when the endpoint is idle, so downstream FFmpeg timestamps never stall.
 //
-// Exit codes: 0 clean, 1 usage, 2 device/audio failure (reason on stderr).
+// Exit codes: 0 clean, 1 usage, 2 device/audio failure, 3 device gone or
+// invalidated mid-capture (unplugged / default switched). The main app
+// respawns onto the Windows default endpoint on any nonzero exit.
+// This helper is bundled inside Wicked Clips and only ever run by it.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -98,6 +101,15 @@ std::string JsonEscape(const std::string& in) {
 }
 
 int Fail(const char* what, HRESULT hr) {
+  // Device-gone gets plain words + its own exit code: the main app shows
+  // this line to the user while it switches to the default output.
+  if (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+      hr == AUDCLNT_E_RESOURCES_INVALIDATED || hr == E_NOTFOUND) {
+    std::fprintf(stderr,
+                 "The selected audio device is no longer available "
+                 "(unplugged or switched).\n");
+    return 3;
+  }
   std::fprintf(stderr, "%s failed (HRESULT 0x%08lx)\n", what,
                static_cast<unsigned long>(hr));
   return 2;
@@ -131,6 +143,7 @@ int ListDevices() {
 
   UINT count = 0;
   collection->GetCount(&count);
+  std::vector<std::string> usedNames;
   std::string json = "{\"devices\":[";
   bool first = true;
   for (UINT i = 0; i < count; ++i) {
@@ -153,6 +166,17 @@ int ListDevices() {
       PropVariantClear(&value);
     }
     if (name.empty()) name = "Playback device";
+    // Two identical headsets must stay distinguishable in the picker.
+    {
+      std::string base = name;
+      int suffix = 2;
+      auto taken = [&](const std::string& n) {
+        for (const auto& u : usedNames) if (u == n) return true;
+        return false;
+      };
+      while (taken(name)) name = base + " (" + std::to_string(suffix++) + ")";
+      usedNames.push_back(name);
+    }
 
     if (!first) json += ",";
     first = false;
@@ -189,6 +213,19 @@ bool WriteSilence(size_t frames) {
 }
 
 int Capture(const char* deviceArg) {
+  if (deviceArg && std::strlen(deviceArg) > 512) {
+    std::fprintf(stderr, "Audio device id is too long.\n");
+    return 1;
+  }
+  if (deviceArg) {
+    for (const unsigned char* c =
+             reinterpret_cast<const unsigned char*>(deviceArg); *c; ++c) {
+      if (*c < 0x20 || *c == 0x7f) {
+        std::fprintf(stderr, "Audio device id contains invalid characters.\n");
+        return 1;
+      }
+    }
+  }
   ComPtr<IMMDeviceEnumerator> enumerator;
   HRESULT hr = CreateEnumerator(enumerator);
   if (FAILED(hr)) return Fail("MMDeviceEnumerator", hr);
@@ -277,6 +314,22 @@ int Capture(const char* deviceArg) {
         break;
       }
       bool ok = true;
+      if (bufferFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+        // Driver dropped samples (device switch / reset): keep going, the
+        // silence pacer below re-aligns output to the steady clock.
+        std::fprintf(stderr, "Audio stream discontinuity; continuing.\n");
+      }
+      // Clock-drift guard: never run more than 500 ms ahead of real time,
+      // or an initial burst would push game audio out of sync for good.
+      const double elapsedNow =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+              .count();
+      if (frames > 0 &&
+          framesWritten > static_cast<long long>(elapsedNow * kSampleRate) +
+                              kSampleRate / 2) {
+        capture->ReleaseBuffer(frames);
+        continue;
+      }
       if (frames > 0) {
         if (bufferFlags & AUDCLNT_BUFFERFLAGS_SILENT) {
           ok = WriteSilence(frames);
@@ -318,10 +371,10 @@ int main(int argc, char** argv) {
   const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   if (FAILED(hr)) return Fail("CoInitializeEx", hr);
   int result = 1;
-  if (argc >= 2 && std::strcmp(argv[1], "devices") == 0) {
+  if (argc == 2 && std::strcmp(argv[1], "devices") == 0) {
     result = ListDevices();
-  } else if (argc >= 2 && std::strcmp(argv[1], "capture") == 0) {
-    result = Capture(argc >= 3 ? argv[2] : "default");
+  } else if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "capture") == 0) {
+    result = Capture(argc == 3 ? argv[2] : "default");
   } else {
     std::fprintf(stderr, "Usage: WickedAudio.exe devices | capture <endpoint-id|default>\n");
   }

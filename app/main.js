@@ -5,6 +5,7 @@ const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotk
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart}=require('./lib/reliability');
+const {sanitizeAudioDevices,planAudioRecovery,nativeAudioBitrate}=require('./lib/audio-helper');
 app.setAppUserModelId('com.wickeddevelopment.clips');
 // Last-resort guards: log unexpected errors and keep the app alive instead of crashing.
 // The capture worker has its own render-process-gone recovery; this catches everything else.
@@ -79,6 +80,9 @@ function registerChild(child){if(!child)return child;activeChildren.add(child);c
 const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','WickedAudio.exe'):path.join(__dirname,'native','WickedAudio','publish','WickedAudio.exe');
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
+// Last native-audio outcome for Diagnostics, so a PC test can prove in-app
+// that the bundled helper ran (or exactly why it fell back).
+let lastAudioError='',lastAudioDevice='',audioRecoveriesTotal=0;
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
 // Fire-and-forget command to the hidden capture worker (used for the save chime).
 function captureCommand(payload){if(captureWin&&!captureWin.isDestroyed()&&!captureWin.webContents.isDestroyed())try{captureWin.webContents.send('capture-command',payload)}catch{}}
@@ -456,6 +460,57 @@ async function sweepOrphanBufferDirs(){
   }catch(e){console.warn('Wicked Clips: orphan buffer sweep skipped:',error(e))}
   return orphanSweepRemoved;
 }
+
+// The WickedAudio helper is bundled inside the main app and only ever run
+// by this process (windowsHide, registered in activeChildren, killed on
+// stop/quit) — nothing for the user to install or launch separately.
+function stopAudioSilence(ctx){if(ctx.audioSilenceTimer){clearInterval(ctx.audioSilenceTimer);ctx.audioSilenceTimer=null}}
+function startAudioSilence(ctx){
+  // Keep FFmpeg's audio pipe fed with silence while the helper recovers, so
+  // a device unplug can never stall segment muxing or desync the buffer.
+  if(ctx.audioSilenceTimer)return;
+  const silence=Buffer.alloc(48000*8/10); // 100 ms of 48 kHz stereo float32
+  ctx.audioSilenceTimer=setInterval(()=>{
+    if(ctx.stopping||!ctx.alive||engine!==ctx){stopAudioSilence(ctx);return}
+    const input=ctx.child.stdio[3];
+    if(input?.writable&&input.writableLength<1048576){try{input.write(silence)}catch{}}
+  },100);
+  ctx.audioSilenceTimer.unref?.();
+}
+function spawnAudioHelper(ctx,deviceId){
+  ctx.audioDeviceUsed=deviceId;lastAudioDevice=deviceId;
+  const helper=registerChild(spawn(audioPath(),['capture',deviceId],{stdio:['ignore','pipe','pipe'],windowsHide:true}));
+  ctx.audioChild=helper;let audioErrors='',settled=false,sawData=false;
+  helper.stdout.on('data',chunk=>{
+    if(!sawData){sawData=true;stopAudioSilence(ctx);if(engine===ctx){audioActive=true;update()}}
+    if(!ctx.alive||ctx.stopping||!ctx.child.stdio[3]?.writable)return;
+    const input=ctx.child.stdio[3];
+    // Backpressure: pause the helper instead of silently dropping audio.
+    if(input.writableLength>1048576){helper.stdout.pause();input.once('drain',()=>{try{helper.stdout.resume()}catch{}});return}
+    try{input.write(chunk)}catch{}
+  });
+  helper.stderr.on('data',b=>{audioErrors=(audioErrors+b.toString()).slice(-1200)});
+  const gone=reason=>{
+    if(settled)return;settled=true;
+    if(ctx.stopping||shouldQuit||engine!==ctx||!ctx.alive)return;
+    lastAudioError=reason;audioActive=false;update();
+    const plan=planAudioRecovery(ctx.audioRecoveries);
+    startAudioSilence(ctx);
+    if(plan.action==='respawn-default'){
+      ctx.audioRecoveries=plan.attempt;audioRecoveriesTotal++;
+      backend='wasapi-device-recovering';
+      notice('Audio device changed',`${reason} Switching game sound to the Windows default output — recording continues.`,false);
+      setTimeout(()=>{if(!ctx.stopping&&!shouldQuit&&engine===ctx&&ctx.alive)spawnAudioHelper(ctx,'default')},plan.delayMs).unref?.();
+    }else{
+      backend='wasapi-device-silent';
+      notice('Game sound stopped',`${reason} Video keeps recording; check the output device in Settings, then restart replay.`);
+    }
+    update();
+  };
+  helper.on('error',e=>gone('Audio helper could not start: '+error(e)));
+  helper.on('close',code=>{if(code!==0)gone((audioErrors.trim().split(/\r?\n/).pop()||`Audio helper exited with code ${code}.`).slice(0,200))});
+  return helper;
+}
 async function recordStart(container='webm'){
   if(engine)throw Error('Replay is already starting or active.');verifyFFmpeg();
   const useNative=nativeAudioAvailable()&&['system','both'].includes(settings.audioMode);
@@ -469,16 +524,16 @@ async function recordStart(container='webm'){
   else if(useNative)args.push('-map','0:v:0','-map','1:a:0');
   else args.push('-map','0:v:0','-map','0:a?');
   args.push('-c:v','copy','-c:a',useNative?'libopus':'copy');
-  if(useNative)args.push('-b:a','128k');
+  if(useNative)args.push('-b:a',nativeAudioBitrate(settings.lowResource));
   args.push('-f','segment','-segment_time','2','-reset_timestamps','1','-segment_format','matroska',path.join(dir,'seg_%09d.mkv'));
   const child=registerChild(spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true}));
-  const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,bytesDropped:0,overloaded:false,container};engine=ctx;
+  const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,audioRecoveries:0,audioSilenceTimer:null,audioDeviceUsed:useNative?(settings.audioDeviceId||'default'):'',bytesDropped:0,overloaded:false,container};engine=ctx;lastAudioDevice=ctx.audioDeviceUsed;
   child.stderr.on('data',b=>{ctx.stderr=(ctx.stderr+b.toString()).slice(-3000)});
   // A stopped/reconfigured engine can close after its replacement is already live.
   // Only the current engine may clear the global recording flags, otherwise the
   // slow close of an old FFmpeg process silently turns a healthy replay buffer off.
-  child.on('error',e=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);notice('Capture engine failed',error(e));update()});
-  child.on('close',code=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);
+  child.on('error',e=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}stopAudioSilence(ctx);if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);notice('Capture engine failed',error(e));update()});
+  child.on('close',code=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}stopAudioSilence(ctx);if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);
     if(!ctx.stopping&&code!==0&&!shouldQuit){
       const why=(ctx.stderr.trim().split(/\r?\n/).pop()||`FFmpeg returned ${code}.`).slice(0,160);
       notice('Encoder restarting',why+' Rebuilding the replay buffer…',false);lastCrashReason=why;
@@ -487,13 +542,7 @@ async function recordStart(container='webm'){
     }
     update()});
   child.stdin.on('error',e=>{if(!ctx.stopping)console.warn('Wicked capture stdin:',error(e))});
-  if(useNative){
-    const helper=registerChild(spawn(audioPath(),['capture',settings.audioDeviceId||'default'],{stdio:['ignore','pipe','pipe'],windowsHide:true}));ctx.audioChild=helper;let audioErrors='';
-    helper.stdout.on('data',chunk=>{if(!ctx.alive||!ctx.child.stdio[3]?.writable)return;const input=ctx.child.stdio[3];if(input.writableLength>1048576){ctx.bytesDropped+=chunk.length;return}try{input.write(chunk)}catch{}});
-    helper.stderr.on('data',b=>{audioErrors=(audioErrors+b.toString()).slice(-1200)});
-    helper.on('error',e=>notice('Audio device error',error(e)));
-    helper.on('close',code=>{if(!ctx.stopping&&code!==0){audioActive=false;update();notice('Selected audio device stopped',audioErrors||`Audio helper code ${code}. Check the output device selection.`)}});
-  }
+  if(useNative)spawnAudioHelper(ctx,settings.audioDeviceId||'default');
   update();return {started:true,source:liveSource};
 }
 function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive)return;if(!data)return;
@@ -519,7 +568,7 @@ function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');r
   // while Game Mode is active must not overwrite the stop already queued for it.
   if(!gameModeActive())captureDesired=true;
   liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();const actual=captureHealth.width&&captureHealth.height?`${captureHealth.width}×${captureHealth.height}`:settings.resolution;notice('Instant replay is live',`${settings.fps} FPS • ${actual} • up to 5m rolling buffer`,false);return true}
-async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;recording=false;audioActive=false;engine=null;update();
+async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;stopAudioSilence(ctx);recording=false;audioActive=false;engine=null;update();
   // End stdin AND wait: returning immediately leaked a hung segment FFmpeg that
   // kept its session folder (and CPU) through restarts and quit. stopChild
   // escalates kill -> SIGKILL on a bounded timer and reports what happened.
@@ -950,10 +999,14 @@ app.on('before-quit',()=>{shouldQuit=true;releaseOcrWorker().catch(()=>{});if(en
 // shouldQuit first, so an explicit quit still proceeds normally.
 app.on('window-all-closed',e=>{if(!shouldQuit)e.preventDefault()});
 function outputDevices(){return new Promise(resolve=>{
-  if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture is unavailable in this build; Windows default output still records.'});return}
-  const proc=registerChild(spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']}));let data='',err='';const timeout=setTimeout(()=>{proc.kill();resolve({available:false,devices:[],note:'Audio device lookup timed out.'})},5000);
+  const fallback=note=>resolve({available:false,devices:[{id:'default',name:'Follow Windows default playback output',default:true}],note});
+  if(!nativeAudioAvailable()){fallback('Per-device capture is unavailable in this build; Windows default output still records.');return}
+  const proc=registerChild(spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']}));let data='',err='',done=false;
+  const finish=fn=>{if(done)return;done=true;clearTimeout(timeout);fn()};
+  const timeout=setTimeout(()=>{proc.kill();finish(()=>fallback('Audio device lookup timed out; Windows default output still records.'))},5000);
   proc.stdout.on('data',b=>{data=(data+b.toString()).slice(0,100000)});proc.stderr.on('data',b=>{err=(err+b.toString()).slice(-500)});
-  proc.on('error',e=>{clearTimeout(timeout);resolve({available:false,devices:[],note:error(e)})});proc.on('close',code=>{clearTimeout(timeout);try{const parsed=JSON.parse(data);if(code!==0||!Array.isArray(parsed.devices))throw Error(err||'Invalid audio device response');resolve({available:true,devices:[{id:'default',name:'Follow Windows default playback output',default:true},...parsed.devices],note:'WASAPI loopback captures playback from the selected output device.'})}catch(e){resolve({available:false,devices:[],note:error(e)})}})
+  proc.on('error',e=>finish(()=>fallback(error(e))));
+  proc.on('close',code=>finish(()=>{try{const parsed=JSON.parse(data);if(code!==0||!Array.isArray(parsed.devices))throw Error(err.trim()||'Invalid audio device response');resolve({available:true,devices:[{id:'default',name:'Follow Windows default playback output',default:true},...sanitizeAudioDevices(parsed.devices)],note:'Included in Wicked Clips — captures playback from the selected output device. Nothing to install or run separately.'})}catch(e){fallback(error(e))}}));
 })}
 // Read-only snapshot for the Diagnostics panel. Everything here is collected
 // from data Wicked Clips already owns — no extra background work is added.
@@ -961,7 +1014,7 @@ function ffmpegVersion(){try{const out=require('node:child_process').execFileSyn
 function diagnostics(){const m=metrics();return {
   app:'Wicked Clips '+app.getVersion(),electron:process.versions.electron,chrome:process.versions.chrome,node:process.versions.node,
   os:`${os.type()} ${os.release()} (${os.arch()})`,ffmpeg:ffmpegVersion(),encoder:exportEncoder,
-  audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,lastSaveError,
+  audioBackend:backend,nativeAudio:nativeAudioAvailable(),audioHelper:{bundled:true,present:nativeAudioAvailable(),path:audioPath(),lastDevice:lastAudioDevice,lastError:lastAudioError,recoveries:audioRecoveriesTotal},captureHealth,restartCount,lastCrashReason,lastSaveError,
   captureDesired,recording,gameMode:!!settings.gameMode,
   userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,storageCapGB:Number(settings.storageCapGB)||0,lowResource:!!settings.lowResource,
   packaged:app.isPackaged,update:updater?updater.status():null,autoUpdateCheck:settings.autoUpdateCheck!==false,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length,orphanSweepRemoved:[...orphanSweepRemoved],activeChildren:activeChildren.size

@@ -140,4 +140,8 @@ window.wicked.on('capture-command',msg=>{
 // Announce readiness only now that the command listener exists; main replays anything
 // that was queued while capture.html was still loading.
 try{window.wicked.captureReady()}catch{}
-commandQueue=commandQueue.then(async()=>{state=await window.wicked.state();if(state.settings.autoStart&&!state.settings.gameMode)await start()}).catch(e=>window.wicked.captureWarning(error(e)));
+// Standby by default: the worker window exists idle (no capture stream, no
+// encoder, no helper) until main says capture is wanted — the explicit
+// start-on-open opt-in at launch, or the user pressing Start. A rebuilt
+// worker after a crash likewise stays idle if the user had stopped.
+commandQueue=commandQueue.then(async()=>{state=await window.wicked.state();if(state.captureDesired&&!state.settings.gameMode)await start()}).catch(e=>window.wicked.captureWarning(error(e)));

@@ -5,8 +5,8 @@ const DEFAULT_SETTINGS=Object.freeze({
   // Lighter out-of-the-box replay: 720p/30 uses a fraction of the CPU of 1080p/60.
   // The Max Quality preset still switches to native/60 when the PC can afford it.
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
-  shotMode:'region',shotDelay:0,shotCopy:true,storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
-  notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,autoStart:true,gameMode:false,lowResource:false,autoUpdateCheck:true,cloudUpload:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
+  shotMode:'region',shotDelay:0,shotCopy:true,shotFormat:'png',shotJpgQuality:90,shotCursor:false,shotLabel:'',storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
+  notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,startCaptureOnOpen:false,gameMode:false,lowResource:false,autoUpdateCheck:true,cloudUpload:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
 // applying a preset goes through the same coordinated restart path as a manual change.
@@ -30,9 +30,22 @@ function normalizeSettings(current,patch={}){
   // 0 = keep every clip (unlimited). Otherwise keep the newest N and prune the rest.
   if('maxClips'in patch&&Number.isFinite(asNumber(patch.maxClips)))out.maxClips=Math.min(1000,Math.max(0,Math.floor(asNumber(patch.maxClips))));
   for(const key of ['clipHotkey','durationHotkey','bufferHotkey','overlayHotkey','bookmarkHotkey','screenshotHotkey','screenshotFallbackHotkey','gameModeHotkey'])if(key in patch&&validateHotkey(patch[key]))out[key]=String(patch[key]);
-  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','autoStart','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck','cloudUpload'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
+  for(const key of ['notifications','toastOverlay','soundAlerts','launchAtLogin','gameMode','shotCopy','lowResource','micNoiseSuppression','bookmarkSavesClip','autoUpdateCheck','cloudUpload','shotCursor'])if(key in patch&&typeof patch[key]==='boolean')out[key]=patch[key];
+  // Start-on-open is opt-in (default OFF: the app opens in standby and nothing
+  // records until Start is clicked). Migration: the legacy autoStart key is
+  // IGNORED wherever it appears — its old default was true, so a stored true
+  // cannot prove an explicit choice, and honoring it would keep capture
+  // running constantly for everyone. (Launch loads the settings file through
+  // this same patch path, so there is no safe way to honor it as a toggle.)
+  if(typeof patch.startCaptureOnOpen==='boolean')out.startCaptureOnOpen=patch.startCaptureOnOpen;
+  if(typeof out.startCaptureOnOpen!=='boolean')out.startCaptureOnOpen=false;
   if('shotMode'in patch&&['region','full','window'].includes(patch.shotMode))out.shotMode=patch.shotMode;
   if('shotDelay'in patch&&[0,3,5,10].includes(asNumber(patch.shotDelay)))out.shotDelay=asNumber(patch.shotDelay);
+  // Screenshot save options: PNG + no cursor by default (the pre-Phase-9
+  // behavior); JPG quality only matters when JPG is picked.
+  if('shotFormat'in patch&&['png','jpg'].includes(patch.shotFormat))out.shotFormat=patch.shotFormat;
+  if('shotJpgQuality'in patch&&Number.isFinite(asNumber(patch.shotJpgQuality)))out.shotJpgQuality=Math.min(100,Math.max(40,Math.round(asNumber(patch.shotJpgQuality))));
+  if('shotLabel'in patch&&typeof patch.shotLabel==='string')out.shotLabel=sanitizeShotLabelText(patch.shotLabel);
   if('audioMode'in patch&&['none','system','mic','both'].includes(patch.audioMode))out.audioMode=patch.audioMode;
   if('audioDeviceId'in patch&&typeof patch.audioDeviceId==='string'&&patch.audioDeviceId.length<512)out.audioDeviceId=patch.audioDeviceId;
   if('captureMode'in patch&&['desktop','game'].includes(patch.captureMode))out.captureMode=patch.captureMode;
@@ -46,6 +59,13 @@ function normalizeSettings(current,patch={}){
   if('storageCapGB'in patch&&Number.isFinite(asNumber(patch.storageCapGB)))out.storageCapGB=Math.min(2000,Math.max(0,Math.floor(asNumber(patch.storageCapGB))));
   if('clipNamePrefix'in patch&&typeof patch.clipNamePrefix==='string'){const clean=sanitizeClipPrefix(patch.clipNamePrefix);if(clean)out.clipNamePrefix=clean}
   if(typeof out.autoUpdateCheck!=='boolean')out.autoUpdateCheck=true;
+  if(!['region','full','window'].includes(out.shotMode))out.shotMode='region';
+  if(![0,3,5,10].includes(asNumber(out.shotDelay)))out.shotDelay=0;else out.shotDelay=asNumber(out.shotDelay);
+  if(typeof out.shotCopy!=='boolean')out.shotCopy=true;
+  if(!['png','jpg'].includes(out.shotFormat))out.shotFormat='png';
+  out.shotJpgQuality=Number.isFinite(asNumber(out.shotJpgQuality))?Math.min(100,Math.max(40,Math.round(asNumber(out.shotJpgQuality)))):90;
+  if(typeof out.shotCursor!=='boolean')out.shotCursor=false;
+  out.shotLabel=sanitizeShotLabelText(out.shotLabel);
   return out;
 }
 function fmt(s){s=Number.isFinite(+s)?Math.max(0,Math.round(+s)):0;return s>=60?`${Math.floor(s/60)}m${s%60?' '+s%60+'s':''}`:`${s}s`}
@@ -74,6 +94,7 @@ function clipsToPruneBytes(clips,capBytes){
   }
   return doomed;
 }
+function sanitizeShotLabelText(s){return String(s||'').replace(/[<>:\"/\\|?*\x00-\x1f\x7f]/g,'').replace(/\s+/g,' ').trim().replace(/[. ]+$/,'').slice(0,40)}
 function sanitizeClipLabel(s){return String(s||'').replace(/[\x00-\x1f\x7f]/g,'').replace(/\s+/g,' ').trim().slice(0,80)}
 function sanitizeClipTags(v){const raw=Array.isArray(v)?v:String(v||'').split(',');const out=[];for(const t of raw){const clean=String(t||'').replace(/[#\x00-\x1f\x7f]/g,'').replace(/\s+/g,' ').trim().slice(0,24);if(clean&&!out.some(x=>x.toLowerCase()===clean.toLowerCase()))out.push(clean);if(out.length>=8)break}return out}
-module.exports={sanitizeClipLabel,sanitizeClipTags,DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix};
+module.exports={sanitizeClipLabel,sanitizeClipTags,sanitizeShotLabelText,DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,validateHotkey,normalizeSettings,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix};

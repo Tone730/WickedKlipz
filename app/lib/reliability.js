@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
+const { safeEnd } = require('./pipe-guard');
 
 // End a child's inputs and WAIT for it to exit. A segment FFmpeg that ignores
 // stdin EOF used to leak forever (holding its session folder and burning CPU);
@@ -28,8 +29,10 @@ function stopChild(child, { graceMs = 3000, killMs = 1500, endInputs = true } = 
     child.once('close', (code, signal) => finish(code, signal));
     child.once('error', e => finish(null, null, e instanceof Error ? e.message : String(e)));
     if (endInputs) {
-      try { child.stdio?.[3]?.end() } catch {}
-      try { child.stdin?.end() } catch {}
+      // safeEnd: ending a pipe whose reader already died must not become an
+      // async EPIPE uncaught exception during shutdown.
+      safeEnd(child.stdio?.[3]);
+      safeEnd(child.stdin);
     }
     killTimer = setTimeout(() => {
       forced = true;
@@ -119,4 +122,62 @@ function shouldApplySetting(dirtyIds, id, activeId = null) {
   return !(dirtyIds && typeof dirtyIds.has === 'function' && dirtyIds.has(id));
 }
 
-module.exports = { stopChild, planOrphanSweep, moveFile, shouldAutoRestart, shouldApplySetting };
+// Capture must never start just because the app opened. Only an explicit
+// opt-in toggle (default OFF) starts the buffer on launch; Game Mode wins
+// even then. The legacy autoStart key is deliberately not consulted here:
+// its old default was true, so a stored true cannot prove the user chose it.
+function shouldStartCaptureOnOpen(settings) {
+  return !!settings && settings.startCaptureOnOpen === true && !settings.gameMode;
+}
+
+// ONE restart budget shared by every capture recovery path (worker
+// render-process-gone, encoder close, audio-pipe death, overload, helper
+// respawn). Separate per-path counters let a crash loop rotate through paths
+// and toast forever; a shared cap with growing backoff ends the loop, after
+// which the caller stops to standby and says so once.
+function createRestartBudget({ max = 3, windowMs = 5 * 60 * 1000 } = {}) {
+  let stamps = [];
+  const prune = now => { stamps = stamps.filter(t => now - t < windowMs); };
+  return {
+    // Returns {allowed, delayMs, used}. delayMs grows per restart in the
+    // window (0.7s, 2s, 5s) so a flapping encoder backs off instead of
+    // spinning; denied attempts do not consume budget.
+    tryAcquire(now = Date.now()) {
+      prune(now);
+      if (stamps.length >= max) return { allowed: false, delayMs: 0, used: stamps.length };
+      stamps.push(now);
+      const delays = [700, 2000, 5000];
+      return { allowed: true, delayMs: delays[Math.min(stamps.length - 1, delays.length - 1)], used: stamps.length };
+    },
+    used(now = Date.now()) { prune(now); return stamps.length; },
+    get max() { return max; },
+    get windowMs() { return windowMs; }
+  };
+}
+
+// Notice throttle: the same incident must not toast repeatedly. Identical
+// signatures (digits normalized, so "exited with code 1/2" is one incident)
+// show at most once per window; suppressed repeats are counted for
+// Diagnostics instead of being shown.
+function noticeSignature(title, body) {
+  return (String(title || '') + '|' + String(body || '')).toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+function createNoticeThrottle({ windowMs = 60000 } = {}) {
+  const seen = new Map();
+  let suppressed = 0, lastSuppressed = '';
+  return {
+    shouldShow(title, body, now = Date.now()) {
+      const sig = noticeSignature(title, body);
+      const last = seen.get(sig);
+      if (last !== undefined && now - last < windowMs) { suppressed++; lastSuppressed = sig; return false; }
+      seen.set(sig, now);
+      if (seen.size > 200) for (const [k, t] of seen) if (now - t >= windowMs) seen.delete(k);
+      return true;
+    },
+    get suppressed() { return suppressed; },
+    get lastSuppressed() { return lastSuppressed; },
+    get windowMs() { return windowMs; }
+  };
+}
+
+module.exports = { stopChild, planOrphanSweep, moveFile, shouldAutoRestart, shouldApplySetting, shouldStartCaptureOnOpen, createRestartBudget, createNoticeThrottle, noticeSignature };

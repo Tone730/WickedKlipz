@@ -67,5 +67,16 @@ nsis:
   oneClick: false
   perMachine: true
   allowToChangeInstallationDirectory: true
+  # Install identity: the NSIS GUID is derived from appId (UUID v5) and keys
+  # the registry InstallLocation/uninstall entries. NEVER change appId and do
+  # not add an explicit guid: either would orphan existing installs (parallel
+  # copy, broken uninstall, auto-update installing beside the old app instead
+  # of upgrading it). A machine first installed under the pre-rename product
+  # name keeps that old folder name on upgrade because NSIS reuses the
+  # recorded InstallLocation, and its old shortcut name is what Windows shows
+  # as the toast sender; updates still apply in place regardless of folder
+  # name. Fresh installs default to Program Files\Wicked Clips (productName)
+  # with a Wicked Clips shortcut. To fully rename an old machine: uninstall,
+  # delete any leftover old-name shortcut, then install fresh.
   artifactName: "WickedClips-Setup-${version}.${ext}"
 

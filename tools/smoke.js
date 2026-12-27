@@ -140,7 +140,7 @@ async function waitForNoChildren(parentPid, timeoutMs = 12000) {
   fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({
     duration: 30, discordMB: 24, captureSourceId: 'screen:0:0', captureSourceName: 'Entire screen',
     captureMode: 'desktop', fps: 60, quality: 'balanced', resolution: '1080p', maxClips: 3,
-    notifications: true, toastOverlay: true, launchAtLogin: false, autoStart: false,
+    notifications: true, toastOverlay: true, launchAtLogin: false, startCaptureOnOpen: false,
     audioMode: 'system', audioDeviceId: 'default', output: clipsDir
   }));
   // Seed four old clips with a limit of three. Startup retention must delete the

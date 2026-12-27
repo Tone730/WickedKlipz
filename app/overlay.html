@@ -2,7 +2,7 @@
 <body><div class="side-wrap">
   <header class="side-head"><div class="side-logo">W<span></span></div><div class="side-brand"><b>WICKED <em>CLIPS</em></b><small>IN-GAME COMMAND CENTER</small></div><button id="close" class="close-btn" aria-label="Close side panel">×</button></header>
   <div class="replay-status" id="liveStatus"><span class="pulse"></span><span id="liveText">STARTING REPLAY BUFFER</span><span class="tiny-wave">▂▅▃▆▂▃▅</span></div>
-  <nav class="side-tabs" aria-label="Panel pages"><button class="tab-btn active" data-panel="replay">◉ &nbsp; Replay</button><button class="tab-btn" data-panel="clips">▣ &nbsp; Clips</button><button class="tab-btn" data-panel="settings">⚙ &nbsp; Settings</button></nav>
+  <nav class="side-tabs" aria-label="Panel pages"><button class="tab-btn active" data-panel="replay">◉ &nbsp; Replay</button><button class="tab-btn" data-panel="clips">▣ &nbsp; Clips</button><button class="tab-btn" data-panel="shots">◎ &nbsp; Shots</button><button class="tab-btn" data-panel="settings">⚙ &nbsp; Settings</button></nav>
   <main>
     <section class="pane active" id="pane-replay">
       <div class="game-summary"><div class="game-ico">◈</div><div><small>LIVE CAPTURE SOURCE</small><strong id="currentGame">Full Desktop</strong></div><span id="captureQuality">1080p 60FPS</span></div>
@@ -20,6 +20,22 @@
       <div class="config-card"><label class="checkline"><input id="trimEnable" type="checkbox"> Trim before export</label><div class="trim-slide off" id="trimSlide"><div class="trim-track"><i id="trimFill"></i></div><input type="range" id="trimStart" min="0" max="1" step="0.01" value="0" disabled aria-label="Trim start"><input type="range" id="trimEnd" min="0" max="1" step="0.01" value="0" disabled aria-label="Trim end"></div><div class="trim-labels"><span>START<b id="trimStartLabel">0:00.0</b></span><span>END<b id="trimEndLabel">0:00.0</b></span></div><p class="tiny-help" id="trimSummary">Select a clip to trim.</p></div><label class="field" for="exportMB">DISCORD MP4 MAX FILE SIZE</label><div class="row-two"><select id="exportMB"><option value="8">8 MB</option><option value="24">24 MB</option><option value="50">50 MB</option><option value="100">100 MB</option><option value="500">500 MB</option></select><button class="primary" id="exportSide" disabled>EXPORT MP4</button></div>
       <div class="export-feedback hidden" id="exportFeedback"><span id="exportLabel">Exporting MP4…</span><div class="progress-track"><i id="exportBar"></i></div></div><div class="row-two"><button class="minor" id="showSelected" disabled>▱ &nbsp; SHOW FILE</button><button class="minor" id="openClipsFolder">▤ &nbsp; OPEN FOLDER</button></div>
       <p class="tiny-help">A short, small Discord export may be compressed more than the full-quality original.</p>
+    </section>
+    <section class="pane" id="pane-shots">
+      <div class="section-head page-heading"><span>SCREENSHOTS</span><small>WORKS WITHOUT REPLAY RUNNING</small></div>
+      <button id="shotFull" class="primary">◎ &nbsp; FULL SCREEN — SAVE NOW</button>
+      <div class="row-two"><button id="shotRegion" class="secondary shot-mode-btn">▭ &nbsp; REGION</button><button id="shotWindow" class="secondary shot-mode-btn">▦ &nbsp; WINDOW</button></div>
+      <p class="tiny-help">Full Screen saves and copies right away. Region and Window open the screenshot tool so you can draw, mark up and read text. This panel hides itself first, so it is never in the shot — and taking a screenshot never starts the replay buffer.</p>
+      <div class="config-card"><div class="section-head"><span>SCREENSHOT OPTIONS</span><small>SAVE INSTANTLY</small></div>
+        <label class="field" for="shotDelaySide">CAPTURE DELAY</label><select id="shotDelaySide"><option value="0">Off — capture right away</option><option value="3">3 seconds</option><option value="5">5 seconds</option><option value="10">10 seconds</option></select>
+        <div class="row-two fields"><div><label class="field" for="shotFormatSide">SAVE AS</label><select id="shotFormatSide"><option value="png">PNG — sharpest</option><option value="jpg">JPG — smaller file</option></select></div><div><label class="field" for="shotQualitySide">JPG QUALITY</label><select id="shotQualitySide"><option value="70">70 — smallest</option><option value="80">80</option><option value="90">90 — recommended</option><option value="95">95 — sharpest JPG</option></select></div></div>
+        <label class="field" for="shotLabelSide">LABEL IN FILE NAME (OPTIONAL)</label><input id="shotLabelSide" maxlength="40" placeholder="e.g. clutch">
+        <label class="checkline"><input id="shotCopySide" type="checkbox"> Also copy to clipboard when saved</label>
+        <label class="checkline"><input id="shotCursorSide" type="checkbox"> Include mouse cursor in the shot</label>
+        <p class="tiny-help">Cursor is off by default. With it on, Full Screen opens the screenshot tool so the cursor can be drawn in exactly where it was.</p>
+      </div>
+      <div class="section-head"><span>RECENT SCREENSHOTS</span><small id="shotCount">0 SHOTS</small></div>
+      <div class="shot-grid" id="shotRecent"><p class="empty-list">No screenshots yet. Take one above.</p></div>
     </section>
     <section class="pane" id="pane-settings">
       <div class="section-head page-heading"><span>CAPTURE SETTINGS</span><small>APPLY HERE · NO APP SWITCHING</small></div>

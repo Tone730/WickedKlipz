@@ -202,6 +202,7 @@ function readTrim(){if(!$('trimEnable').checked)return null;const c=trimClip();i
 const UPDATE_LABELS={dev:'CHECK FOR UPDATES',unconfigured:'CHECK FOR UPDATES',idle:'CHECK FOR UPDATES',checking:'CHECKING…',current:'UP TO DATE',available:'UPDATE AVAILABLE',downloading:'DOWNLOADING',ready:'RESTART TO UPDATE',empty:'NO UPDATE YET',error:'CHECK FAILED'};
 let updateSnapshot={state:'idle'};
 function updateStatusText(u){
+  if(u.message)return u.message;
   const cur=u.currentVersion||state?.version||'';
   switch(u.state){
     case 'dev':return 'Updates work in the installed app. This development build cannot update itself.';
@@ -239,7 +240,7 @@ function paintUpdate(status){
     const show=(st==='available'||st==='ready')&&dismissedUpdateVersion()!==String(u.version||'');
     banner.classList.toggle('hidden',!show);
     if(show){$('updateBannerTitle').textContent=st==='ready'?`Wicked Clips v${u.version} is ready to install`:`Update available: Wicked Clips v${u.version}`;
-      $('updateBannerBody').textContent=st==='ready'?'Restart to finish updating. Your clips, settings and hotkeys are kept.':'Download it right here in the app — no repos or links. Nothing installs until you click.';
+      $('updateBannerBody').textContent=u.message||(st==='ready'?'Restart to finish updating. Your clips, settings and hotkeys are kept.':'Download it right here in the app — no repos or links. Nothing installs until you click.');
       $('updateBannerAction').textContent=st==='ready'?'Restart & install':'Update now'}
   }
 }

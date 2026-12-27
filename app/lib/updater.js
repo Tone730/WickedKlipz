@@ -7,6 +7,16 @@
 // user clicks Update now / Restart & install. Nothing installs silently and
 // users never hunt through repos or links.
 //
+// Always-latest rule (v1.4.3): electron-updater targets the newest release
+// at check time, but a version found/downloaded earlier goes stale when a
+// newer release ships before the user clicks. So download() and install()
+// re-check the feed first: if something newer than the pending/downloaded
+// version exists, the intermediate is discarded and only the latest is
+// fetched — missing updates never means installing them one by one. The
+// one exception is install() when the re-check itself fails (offline):
+// the already-downloaded update installs, labelled honestly, rather than
+// trapping the user.
+//
 // Unsigned reality: builds are not Authenticode-signed yet, so
 // electron-builder.yml sets win.verifyUpdateCodeSignature=false. Without
 // that, electron-updater would reject every unsigned installer. Integrity
@@ -79,9 +89,17 @@ function createUpdater({ onStatus, onReady, onError, onAvailable,
       catch { state = 'unconfigured'; }
     } else state = 'unconfigured';
   }
-  const status = { state, version: null, currentVersion: version, notes: '', percent: 0, error: null, autoCheck: !!autoCheck };
+  const status = { state, version: null, currentVersion: version, notes: '', percent: 0, error: null, message: null, autoCheck: !!autoCheck };
   const push = patch => { Object.assign(status, patch); try { onStatus && onStatus({ ...status }); } catch {} };
-  let checking = false, downloading = false, timer = null, firstTimer = null;
+  let checking = false, downloading = false, installing = false, timer = null, firstTimer = null;
+  // Version of the installer already on disk (state 'ready'), tracked apart
+  // from status.version so a re-check can compare against it even while
+  // status is being repainted.
+  let downloadedVersion = null;
+  // While an internal re-check runs, feed events are captured here instead
+  // of repainting status, so a downloaded/available update is never
+  // clobbered by 'checking'/'current' before we know if it was superseded.
+  let recheckCapture = null;
 
   if (autoUpdater) {
     autoUpdater.logger = null;
@@ -90,50 +108,141 @@ function createUpdater({ onStatus, onReady, onError, onAvailable,
     autoUpdater.autoInstallOnAppQuit = false;
     autoUpdater.allowPrerelease = false;
     autoUpdater.allowDowngrade = false;
-    autoUpdater.on('checking-for-update', () => push({ state: 'checking', error: null }));
+    autoUpdater.on('checking-for-update', () => { if (!recheckCapture) push({ state: 'checking', error: null, message: null }); });
     autoUpdater.on('update-available', info => {
+      if (recheckCapture) { recheckCapture.info = info || null; return; }
       const v = info && info.version;
-      if (v && !isNewerVersion(v, version)) { push({ state: 'current', version, percent: 0, error: null }); return; }
-      push({ state: 'available', version: v || null, notes: notesText(info && info.releaseNotes), percent: 0, error: null });
+      if (v && !isNewerVersion(v, version)) { push({ state: 'current', version, percent: 0, error: null, message: null }); return; }
+      push({ state: 'available', version: v || null, notes: notesText(info && info.releaseNotes), percent: 0, error: null, message: null });
       try { onAvailable && onAvailable({ ...status }); } catch {}
     });
-    autoUpdater.on('update-not-available', () => push({ state: 'current', version, percent: 0, error: null }));
+    autoUpdater.on('update-not-available', info => {
+      if (recheckCapture) { recheckCapture.info = null; recheckCapture.notAvailable = true; return; }
+      if (status.state === 'ready') return; // a downloaded update stays ready
+      push({ state: 'current', version, percent: 0, error: null, message: null });
+    });
     autoUpdater.on('download-progress', p => push({ state: 'downloading', percent: Math.max(0, Math.min(100, Math.round((p && p.percent) || 0))) }));
     autoUpdater.on('update-downloaded', info => {
       downloading = false;
-      push({ state: 'ready', version: (info && info.version) || status.version, notes: notesText(info && info.releaseNotes) || status.notes, percent: 100, error: null });
+      downloadedVersion = (info && info.version) || status.version;
+      push({ state: 'ready', version: downloadedVersion, notes: notesText(info && info.releaseNotes) || status.notes, percent: 100, error: null, message: null });
       try { onReady && onReady({ ...status }); } catch (e) { console.warn('Update ready handler failed:', e); }
     });
     autoUpdater.on('error', e => {
+      if (recheckCapture) { recheckCapture.error = e; return; }
       downloading = false;
-      push(friendlyUpdateError(e));
+      push({ ...friendlyUpdateError(e), message: null });
       try { onError && onError(e); } catch {}
     });
   }
 
+  // Re-check the feed against a pending (available or downloaded) version.
+  // Returns { ok, superseded, latestVersion, info, error }. On supersede the
+  // caller decides what happens next; status is left untouched here except
+  // for a plain "checking for the newest" message. On failure the previous
+  // status is restored exactly, so nothing the user already had is lost.
+  async function recheckLatest(pendingVersion) {
+    const before = { ...status };
+    recheckCapture = { info: undefined, notAvailable: false, error: null };
+    checking = true;
+    push({ message: 'Checking for the newest update…', error: null });
+    let result = null, thrown = null;
+    try { result = await autoUpdater.checkForUpdates(); }
+    catch (e) { thrown = e; }
+    const capture = recheckCapture;
+    recheckCapture = null;
+    checking = false;
+    const error = thrown || capture.error;
+    if (error) {
+      push({ state: before.state, version: before.version, notes: before.notes, percent: before.percent, error: before.error, message: before.message });
+      return { ok: false, superseded: false, latestVersion: null, info: null, error };
+    }
+    let info = capture.info;
+    if (info === undefined && result && result.updateInfo) info = result.isUpdateAvailable === false ? null : result.updateInfo;
+    const latestVersion = info && info.version ? String(info.version) : null;
+    const superseded = !!(latestVersion && pendingVersion && isNewerVersion(latestVersion, pendingVersion));
+    if (!superseded) {
+      push({ state: before.state, version: before.version, notes: before.notes, percent: before.percent, error: before.error, message: before.message });
+    }
+    return { ok: true, superseded, latestVersion, info: info || null, error: null };
+  }
+
+  function markSuperseded(latestVersion, info) {
+    downloadedVersion = null; // intermediate installer is discarded, never installed
+    push({
+      state: 'available', version: latestVersion,
+      notes: notesText(info && info.releaseNotes) || '',
+      percent: 0, error: null,
+      message: `Newer update v${latestVersion} found — getting the latest instead.`,
+    });
+    try { onAvailable && onAvailable({ ...status }); } catch {}
+  }
+
+  async function startDownload() {
+    downloading = true;
+    push({ state: 'downloading', percent: 0, error: null });
+    try { await autoUpdater.downloadUpdate(); }
+    catch (e) { downloading = false; push({ ...friendlyUpdateError(e), message: null }); }
+    return { ...status };
+  }
+
   async function check() {
     if (!autoUpdater) return { ...status };
-    if (checking || downloading || status.state === 'ready') return { ...status };
+    if (checking || downloading || installing) return { ...status };
+    if (status.state === 'ready') {
+      // Checking from ready must not lose the downloaded update: only a
+      // strictly newer release supersedes it, and then it is offered as
+      // available (still click-only — checking never downloads).
+      const pending = downloadedVersion || status.version;
+      const r = await recheckLatest(pending);
+      if (r.ok && r.superseded) markSuperseded(r.latestVersion, r.info);
+      else if (!r.ok) push({ message: `Could not check for a newer update. v${pending} is still downloaded and ready to install.` });
+      return { ...status };
+    }
     checking = true;
     try { await autoUpdater.checkForUpdates(); }
-    catch (e) { push(friendlyUpdateError(e)); }
+    catch (e) { push({ ...friendlyUpdateError(e), message: null }); }
     finally { checking = false; }
     return { ...status };
   }
 
   async function download() {
-    if (!autoUpdater || status.state !== 'available' || downloading) return { ...status };
-    downloading = true;
-    push({ state: 'downloading', percent: 0, error: null });
-    try { await autoUpdater.downloadUpdate(); }
-    catch (e) { downloading = false; push(friendlyUpdateError(e)); }
-    return { ...status };
+    if (!autoUpdater || status.state !== 'available' || downloading || checking || installing) return { ...status };
+    const pending = status.version;
+    const r = await recheckLatest(pending);
+    if (!r.ok) {
+      // Cannot prove this is still the latest, so do not fetch a possibly
+      // stale intermediate. Stay available and say why; user can retry.
+      const text = 'Could not check for the newest update, so nothing was downloaded yet. Check your connection and click Update now again.';
+      push({ error: text, message: text });
+      return { ...status };
+    }
+    if (r.superseded) markSuperseded(r.latestVersion, r.info);
+    else push({ message: null });
+    return startDownload();
   }
 
-  function install() {
-    if (!autoUpdater || status.state !== 'ready') return false;
-    setImmediate(() => autoUpdater.quitAndInstall(false, true));
-    return true;
+  async function install() {
+    if (!autoUpdater || status.state !== 'ready' || installing || downloading || checking) return false;
+    installing = true;
+    try {
+      const pending = downloadedVersion || status.version;
+      const r = await recheckLatest(pending);
+      if (r.ok && r.superseded) {
+        // Newer release exists: never install the intermediate. The user
+        // already clicked to update, so fetch the latest now; the ready
+        // prompt fires again when it lands.
+        markSuperseded(r.latestVersion, r.info);
+        installing = false;
+        await startDownload();
+        return false;
+      }
+      if (!r.ok) {
+        push({ message: `Could not check for a newer update (you may be offline) — installing the downloaded v${pending}.` });
+      }
+      setImmediate(() => autoUpdater.quitAndInstall(false, true));
+      return true;
+    } finally { installing = false; }
   }
 
   function stopTimers() {

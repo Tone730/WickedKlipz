@@ -4,6 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spa
 const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
+const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart}=require('./lib/reliability');
 app.setAppUserModelId('com.wickeddevelopment.clips');
 // Last-resort guards: log unexpected errors and keep the app alive instead of crashing.
 // The capture worker has its own render-process-gone recovery; this catches everything else.
@@ -69,6 +70,12 @@ let lastSaveError='',dashboardRestarts=[];
 let captureDesired=false,gameModeResumeCapture=false;
 // Telemetry, in-session bookmarks and auto-restart bookkeeping for the health/reliability pass.
 let captureHealth={},bookmarks=[],restartLog=[],restartCount=0,lastCrashReason='';
+// Registry of every helper process we spawn (segment FFmpeg, audio helper, export
+// FFmpeg, one-off probes) so quit/restart can never leak one. Export FFmpeg also
+// sits in activeFfmpeg, which is the cancel-export set — the recorder must NOT be
+// in that set or cancelling an export would kill the replay buffer.
+const activeChildren=new Set();let orphanSweepRemoved=[];
+function registerChild(child){if(!child)return child;activeChildren.add(child);const drop=()=>activeChildren.delete(child);child.once('close',drop);child.once('error',drop);return child}
 const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','WickedAudio.exe'):path.join(__dirname,'native','WickedAudio','publish','WickedAudio.exe');
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
@@ -152,12 +159,16 @@ function restartCaptureWorker(reason,wasRecording){
     // Fail in-flight requests immediately and stop the encoder before bailing out.
     // Returning first left every captureRequest pending until its own timeout and
     // left no worker at all for later commands.
-    rejectPendingCaptures('Capture worker was restarted.');try{recordStop()}catch{};
+    rejectPendingCaptures('Capture worker was restarted.');recordStop().catch(e=>notice('Capture stop failed',error(e)));
     notice('Capture is unstable',`${reason} Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.`);return;
   }
   lastCrashReason=reason;notice('Capture restarting',`${reason} Rebuilding the capture worker automatically…`,false);
-  rejectPendingCaptures('Capture worker was restarted.');try{recordStop()}catch{};
-  setTimeout(()=>{try{makeCaptureWindow();if(wasRecording)setTimeout(()=>{try{dispatchCapture({action:'start'})}catch(e){notice('Capture restart failed',error(e))}},700);update()}catch(e){notice('Capture restart failed',error(e))}},600)
+  rejectPendingCaptures('Capture worker was restarted.');recordStop().catch(e=>notice('Capture stop failed',error(e)));
+  setTimeout(()=>{try{makeCaptureWindow();if(wasRecording)setTimeout(()=>{try{
+      // Recheck intent at fire time: Game Mode or a manual stop during the
+      // restart window must never resurrect capture the user paused.
+      if(!shouldAutoRestart({shouldQuit,gameMode:gameModeActive(),captureDesired,wasRecording})){update();return}
+      dispatchCapture({action:'start'})}catch(e){notice('Capture restart failed',error(e))}},700);update()}catch(e){notice('Capture restart failed',error(e))}},600)
 }
 function makeCaptureWindow(){
   captureReady=false;
@@ -274,7 +285,7 @@ async function finishScreenshotPng(png,width,height,copy=true,save=true){
   let out=null,item=null,copied=false;
   if(save){
     out=unique(path.join(outputDir(),`Wicked_Shot_${new Date().toISOString().replace(/[:.]/g,'-')}_${width}x${height}.png`));
-    fs.writeFileSync(out,png);
+    await fs.promises.writeFile(out,png);
     item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:png.length,created:Date.now(),duration:0,kind:'still',markers:[]});
     enforceRetention().catch(()=>{});
   }
@@ -422,6 +433,29 @@ function releaseSaveDir(dir){
   if(n<=0){activeSaveDirs.delete(dir);if(pendingDirCleanup.has(dir))cleanupSessionDir(dir)}
   else activeSaveDirs.set(dir,n);
 }
+// Startup sweep: a crash/power loss strands buffer/session_* folders (hundreds of
+// MB each) that cleanupSessionDir never got to remove. Runs once, after the
+// single-instance lock, before capture starts. planOrphanSweep only removes
+// stale, real session dirs — never the active/held session or user clips.
+async function sweepOrphanBufferDirs(){
+  try{
+    const base=recordDir();
+    const entries=[];
+    for(const e of await fs.promises.readdir(base,{withFileTypes:true})){
+      if(!/^session_\d+$/.test(e.name))continue;
+      const full=path.join(base,e.name);
+      try{const st=await fs.promises.lstat(full);entries.push({name:e.name,path:full,mtimeMs:st.mtimeMs,isDirectory:st.isDirectory(),isSymlink:st.isSymbolicLink()})}catch{}
+    }
+    const active=[engine?.dir,...activeSaveDirs.keys(),...pendingDirCleanup].filter(Boolean);
+    const {remove}=planOrphanSweep(entries,{now:Date.now(),activePaths:active});
+    for(const entry of remove){
+      try{await fs.promises.rm(entry.path,{recursive:true,force:true});orphanSweepRemoved.push(entry.name);console.log('Wicked Clips: removed orphaned buffer session',entry.name)}
+      catch(e){console.warn('Wicked Clips: could not remove orphaned buffer session',entry.name,error(e))}
+    }
+    if(orphanSweepRemoved.length)console.log(`Wicked Clips: startup sweep removed ${orphanSweepRemoved.length} orphaned buffer session(s): ${orphanSweepRemoved.join(', ')}`);
+  }catch(e){console.warn('Wicked Clips: orphan buffer sweep skipped:',error(e))}
+  return orphanSweepRemoved;
+}
 async function recordStart(container='webm'){
   if(engine)throw Error('Replay is already starting or active.');verifyFFmpeg();
   const useNative=nativeAudioAvailable()&&['system','both'].includes(settings.audioMode);
@@ -437,24 +471,24 @@ async function recordStart(container='webm'){
   args.push('-c:v','copy','-c:a',useNative?'libopus':'copy');
   if(useNative)args.push('-b:a','128k');
   args.push('-f','segment','-segment_time','2','-reset_timestamps','1','-segment_format','matroska',path.join(dir,'seg_%09d.mkv'));
-  const child=spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true});
+  const child=registerChild(spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true}));
   const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,bytesDropped:0,overloaded:false,container};engine=ctx;
   child.stderr.on('data',b=>{ctx.stderr=(ctx.stderr+b.toString()).slice(-3000)});
   // A stopped/reconfigured engine can close after its replacement is already live.
   // Only the current engine may clear the global recording flags, otherwise the
   // slow close of an old FFmpeg process silently turns a healthy replay buffer off.
-  child.on('error',e=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}notice('Capture engine failed',error(e));update()});
+  child.on('error',e=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);notice('Capture engine failed',error(e));update()});
   child.on('close',code=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);
     if(!ctx.stopping&&code!==0&&!shouldQuit){
       const why=(ctx.stderr.trim().split(/\r?\n/).pop()||`FFmpeg returned ${code}.`).slice(0,160);
       notice('Encoder restarting',why+' Rebuilding the replay buffer…',false);lastCrashReason=why;
-      if(allowRestart())setTimeout(()=>{try{dispatchCapture({action:'restart'});update()}catch(e){notice('Encoder restart failed',error(e))}},700);
+      if(allowRestart())setTimeout(()=>{try{if(!shouldAutoRestart({shouldQuit,gameMode:gameModeActive(),captureDesired,wasRecording:true})){update();return}dispatchCapture({action:'restart'});update()}catch(e){notice('Encoder restart failed',error(e))}},700);
       else notice('Capture is unstable','Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.');
     }
     update()});
   child.stdin.on('error',e=>{if(!ctx.stopping)console.warn('Wicked capture stdin:',error(e))});
   if(useNative){
-    const helper=spawn(audioPath(),['capture',settings.audioDeviceId||'default'],{stdio:['ignore','pipe','pipe'],windowsHide:true});ctx.audioChild=helper;let audioErrors='';
+    const helper=registerChild(spawn(audioPath(),['capture',settings.audioDeviceId||'default'],{stdio:['ignore','pipe','pipe'],windowsHide:true}));ctx.audioChild=helper;let audioErrors='';
     helper.stdout.on('data',chunk=>{if(!ctx.alive||!ctx.child.stdio[3]?.writable)return;const input=ctx.child.stdio[3];if(input.writableLength>1048576){ctx.bytesDropped+=chunk.length;return}try{input.write(chunk)}catch{}});
     helper.stderr.on('data',b=>{audioErrors=(audioErrors+b.toString()).slice(-1200)});
     helper.on('error',e=>notice('Audio device error',error(e)));
@@ -473,6 +507,9 @@ function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive)re
       try{dispatchCapture({action:'restart'})}catch(e){notice('Capture restart failed',error(e))}
     }
     try{ctx.child.stdin.end()}catch{}
+    // The worker restart normally stops this encoder via recordStop; if the
+    // worker is dead too, do not leak a hung FFmpeg holding the session dir.
+    setTimeout(()=>{if(ctx.alive)stopChild(ctx.child,{graceMs:1000}).then(r=>{if(r.forced)notice('Capture engine stopped','The overloaded encoder did not exit and was force-stopped.')}).catch(()=>{})},6000).unref?.();
     return;
   }
   try{ctx.child.stdin.write(buf)}catch(e){console.warn('Chunk write failed:',error(e))}}
@@ -482,7 +519,14 @@ function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');r
   // while Game Mode is active must not overwrite the stop already queued for it.
   if(!gameModeActive())captureDesired=true;
   liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();const actual=captureHealth.width&&captureHealth.height?`${captureHealth.width}×${captureHealth.height}`:settings.resolution;notice('Instant replay is live',`${settings.fps} FPS • ${actual} • up to 5m rolling buffer`,false);return true}
-async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;recording=false;audioActive=false;engine=null;try{ctx.audioChild?.kill()}catch{};try{ctx.child.stdio[3]?.end()}catch{};try{ctx.child.stdin.end()}catch{}update();return true}
+async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;recording=false;audioActive=false;engine=null;update();
+  // End stdin AND wait: returning immediately leaked a hung segment FFmpeg that
+  // kept its session folder (and CPU) through restarts and quit. stopChild
+  // escalates kill -> SIGKILL on a bounded timer and reports what happened.
+  const [seg]=await Promise.all([stopChild(ctx.child,{graceMs:3000,killMs:1500}),ctx.audioChild?stopChild(ctx.audioChild,{graceMs:500,killMs:500}):Promise.resolve(null)]);
+  if(seg.error){lastCrashReason='encoder stop: '+seg.error;notice('Capture engine stop problem',seg.error)}
+  else if(seg.forced){lastCrashReason='encoder force-stopped after stdin EOF timeout';notice('Capture engine force-stopped','The encoder did not exit after its input closed, so it was killed. The replay buffer can restart cleanly.')}
+  update();return true}
 // Non-blocking rolling-buffer cleanup. The original synchronous version walked
 // every segment with statSync/unlinkSync on the main thread every 3 seconds,
 // which could stutter the dashboard during long sessions.
@@ -539,49 +583,62 @@ function loadTrash(){try{trash=JSON.parse(fs.readFileSync(trashLog(),'utf8'));if
   if(changed)saveTrash();return trash}
 function saveTrash(){try{fs.mkdirSync(path.dirname(trashLog()),{recursive:true});fs.writeFileSync(trashLog(),JSON.stringify(trash),'utf8')}catch(e){console.warn('Wicked trash catalog:',error(e))}}
 function trashSnapshot(){loadTrash();return trash.map(t=>({...t,ageDays:Math.max(0,Math.floor((Date.now()-(+t.deletedAt||0))/86400000))}))}
-function trashClip(id){const c=safeClip(id);if(activeClipPaths.has(c.path))throw Error('That clip is exporting right now. Wait for the export to finish.');loadTrash();try{fs.mkdirSync(trashDir(),{recursive:true})}
+const movingClipIds=new Set();
+function moveProgress(label){let last=-1;return (done,total)=>{const pct=total?Math.min(100,Math.floor(done/total*100)):100;if(pct!==last){last=pct;send('progress',{value:pct,label})}}}
+async function trashClip(id){const c=safeClip(id);if(activeClipPaths.has(c.path))throw Error('That clip is exporting right now. Wait for the export to finish.');
+  if(movingClipIds.has(String(id)))throw Error('That clip is already being moved. Wait for it to finish.');
+  movingClipIds.add(String(id));
+  try{loadTrash();try{await fs.promises.mkdir(trashDir(),{recursive:true})}
   catch(e){throw Error('Could not prepare the recycle folder: '+error(e))}
   const stamped=`${Date.now()}-${c.name}`,dest=path.join(trashDir(),stamped);
-  try{fs.copyFileSync(c.path,dest);fs.unlinkSync(c.path)}catch(e){try{if(fs.existsSync(dest))fs.unlinkSync(dest)}catch{}throw Error('Could not move the clip to Recently Deleted: '+error(e))}
+  // Async streamed move: copyFileSync of a multi-GB clip froze the main process
+  // (dashboard, hotkeys, tray) for the whole copy. moveFile renames when it can
+  // and otherwise copies to a temp file, verifies size, then renames into place.
+  try{await moveFile(c.path,dest,{onProgress:moveProgress('Moving clip to Recently Deleted…')})}
+  catch(e){throw Error('Could not move the clip to Recently Deleted: '+error(e))}
   // Keep the full clip record in the bin. Restoring used to rebuild only name/path/size,
   // which silently dropped duration, kind and every bookmark marker on the clip.
-  const entry={id:String(c.id),name:c.name,path:dest,originalPath:c.path,deletedAt:Date.now(),size:fs.statSync(dest).size,
-    created:+c.created||Date.now(),duration:+c.duration||0,kind:c.kind||'original',markers:Array.isArray(c.markers)?c.markers:[]};
+  const entry={id:String(c.id),name:c.name,path:dest,originalPath:c.path,deletedAt:Date.now(),size:(await fs.promises.stat(dest)).size,
+    created:+c.created||Date.now(),duration:+c.duration||0,kind:c.kind||'original',markers:Array.isArray(c.markers)?c.markers:[],source:c.source||''};
   trash.unshift(entry);clips=clips.filter(x=>x!==c);saveTrash();write(catalogFile(),clips);send('library',listClips());send('trash',trashSnapshot());
   // Favorites live in renderer localStorage, keyed by clip id. Keeping the same id in the
   // bin means a restored clip keeps its favorite state; the renderer prunes stale ids itself.
-  return trashSnapshot()}
-function restoreClip(id){loadTrash();const i=trash.findIndex(t=>String(t.id)===String(id));if(i<0)throw Error('That clip is no longer in Recently Deleted.');
+  return trashSnapshot()}finally{movingClipIds.delete(String(id))}}
+async function restoreClip(id){loadTrash();const i=trash.findIndex(t=>String(t.id)===String(id));if(i<0)throw Error('That clip is no longer in Recently Deleted.');
   const entry=trash[i];if(!fs.existsSync(entry.path)){trash.splice(i,1);saveTrash();throw Error('The deleted clip file is missing.')}
+  if(activeClipPaths.has(entry.path))throw Error('That clip is exporting right now. Wait for the export to finish.');
+  if(movingClipIds.has(String(id)))throw Error('That clip is already being moved. Wait for it to finish.');
+  movingClipIds.add(String(id));
+  try{
   let dest=entry.originalPath||path.join(outputDir(),entry.name);
   if(fs.existsSync(dest)){const ext=path.extname(dest),base=dest.slice(0,-ext.length);dest=`${base}-restored-${Date.now()}${ext}`}
-  try{fs.mkdirSync(path.dirname(dest),{recursive:true});fs.copyFileSync(entry.path,dest);fs.unlinkSync(entry.path)}
+  try{await moveFile(entry.path,dest,{onProgress:moveProgress('Restoring clip…')})}
   catch(e){throw Error('Could not restore the clip: '+error(e))}
-  trash.splice(i,1);saveTrash();
+  trash.splice(trash.indexOf(entry),1);saveTrash();
   // Reuse the original id and metadata so bookmarks, duration, kind and favorites
-  // survive the trash → restore round trip exactly.
-  clips.unshift({id:String(entry.id||Date.now()),name:path.basename(dest),path:dest,size:fs.statSync(dest).size,
+  // survive the trash to restore round trip exactly.
+  clips.unshift({id:String(entry.id||Date.now()),name:path.basename(dest),path:dest,size:(await fs.promises.stat(dest)).size,
     created:+entry.created||Date.now(),duration:+entry.duration||0,kind:entry.kind||(dest.endsWith('.mp4')?'discord':'raw'),
-    markers:Array.isArray(entry.markers)?entry.markers:[]});
+    markers:Array.isArray(entry.markers)?entry.markers:[],source:entry.source||''});
   write(catalogFile(),clips);send('library',listClips());send('trash',trashSnapshot());
-  return {clip:clips[0],trash:trashSnapshot()}}
-function purgeTrash(id){loadTrash();const i=id?trash.findIndex(t=>String(t.id)===String(id)):0;
+  return {clip:clips[0],trash:trashSnapshot()}}finally{movingClipIds.delete(String(id))}}
+async function purgeTrash(id){loadTrash();const i=id?trash.findIndex(t=>String(t.id)===String(id)):0;
   if(i<0)throw Error('That clip is no longer in Recently Deleted.');
-  const [entry]=trash.splice(i,1);try{if(fs.existsSync(entry.path))fs.unlinkSync(entry.path)}catch{}
+  const [entry]=trash.splice(i,1);try{await fs.promises.unlink(entry.path)}catch{}
   saveTrash();return trashSnapshot()}
 // On-demand read of the output folder and its subfolders. refreshLibrary() already reads
 // the same files every time the user opens the library, so this adds no watcher or polling.
-function storageStats(){const dir=outputDir();const groups={'Saved clips':0,'Discord exports':0,'Screenshots':0,'Recently Deleted':0,'Segments & other':0};let files=0;
-  const walk=(d,depth)=>{if(depth>4)return;let entries=[];try{entries=fs.readdirSync(d,{withFileTypes:true})}catch{return}
-    for(const e of entries){const p=path.join(d,e.name);if(e.isDirectory()){walk(p,depth+1);continue}
-      if(!e.isFile())continue;let size=0;try{size=fs.statSync(p).size}catch{continue}
+async function storageStats(){const dir=outputDir();const groups={'Saved clips':0,'Discord exports':0,'Screenshots':0,'Recently Deleted':0,'Segments & other':0};let files=0;
+  const walk=async(d,depth)=>{if(depth>4)return;let entries=[];try{entries=await fs.promises.readdir(d,{withFileTypes:true})}catch{return}
+    for(const e of entries){const p=path.join(d,e.name);if(e.isDirectory()){await walk(p,depth+1);continue}
+      if(!e.isFile())continue;let size=0;try{size=(await fs.promises.stat(p)).size}catch{continue}
       files++;
       if(p.startsWith(trashDir()+path.sep))groups['Recently Deleted']+=size;
       else if(/\.png$/i.test(e.name))groups['Screenshots']+=size;
       else if(/\.(webm|mkv|mp4)$/i.test(e.name))groups[/\.mp4$/i.test(e.name)?'Discord exports':'Saved clips']+=size;
       else groups['Segments & other']+=size;
     }};
-  walk(dir,0);
+  await walk(dir,0);
   const total=Object.values(groups).reduce((a,b)=>a+b,0);
   return {total,files,groups,freeMB:metrics().diskFreeMB}}
 // Electron 45 replaced clipboard.writeImage with the W3C ClipboardItem API. Both video
@@ -595,20 +652,20 @@ async function writeClipboardPng(png){
 // A short, bounded helper invocation only on explicit user action; no dependency added.
 async function copyClipImage(id){const c=safeClip(id);
   if(c.kind==='still'){
-    const copied=await writeClipboardPng(fs.readFileSync(c.path));
+    const copied=await writeClipboardPng(await fs.promises.readFile(c.path));
     if(!copied)throw Error('Clipboard access was unavailable.');
     return {ok:true};
   }
   const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'wicked-copy-'));
   try{const out=path.join(tmp,'clip.png');
-    await new Promise((resolve,reject)=>{const p=spawn(ffmpegPath(),['-hide_banner','-loglevel','error','-ss','1','-i',c.path,'-frames:v','1','-vf','scale=1280:-2','-y',out],{windowsHide:true});
+    await new Promise((resolve,reject)=>{const p=registerChild(spawn(ffmpegPath(),['-hide_banner','-loglevel','error','-ss','1','-i',c.path,'-frames:v','1','-vf','scale=1280:-2','-y',out],{windowsHide:true}));
       const timer=setTimeout(()=>p.kill(),12000);let err='';p.stderr.on('data',b=>err=(err+b.toString()).slice(-800));
       p.on('error',reject);p.on('close',code=>{clearTimeout(timer);if(code!==0)reject(Error(err||`FFmpeg exited ${code}`));else resolve()})});
     const png=nativeImage.createFromPath(out).toPNG();
     if(!png||!png.length)throw Error('FFmpeg produced an empty frame.');
     if(!await writeClipboardPng(png))throw Error('Clipboard access was unavailable.');
     return {ok:true};
-  }finally{try{fs.rmSync(tmp,{recursive:true,force:true})}catch{}}}
+  }finally{try{await fs.promises.rm(tmp,{recursive:true,force:true})}catch{}}}
 // Saved-clip retention. The rolling buffer prunes its own segments every 3 seconds, but
 // saved clips used to accumulate forever. Keep only the newest N (settings.maxClips,
 // 0 = unlimited). Sources actively feeding an export are never deleted, and pruning is
@@ -641,7 +698,7 @@ async function enforceRetention(){
   }
 }
 const activeFfmpeg=new Set();
-function ffmpeg(args,{progress,timeoutMs=15*60*1000}={}){verifyFFmpeg();return new Promise((resolve,reject)=>{const cmd=spawn(ffmpegPath(),['-hide_banner','-nostdin',...args],{windowsHide:true}),lines=[];let settled=false;
+function ffmpeg(args,{progress,timeoutMs=15*60*1000}={}){verifyFFmpeg();return new Promise((resolve,reject)=>{const cmd=registerChild(spawn(ffmpegPath(),['-hide_banner','-nostdin',...args],{windowsHide:true})),lines=[];let settled=false;
     activeFfmpeg.add(cmd);
     const timer=setTimeout(()=>{try{cmd.kill()}catch{}setTimeout(()=>{try{cmd.kill('SIGKILL')}catch{}},3000).unref?.();
       if(!settled){settled=true;activeFfmpeg.delete(cmd);reject(Error('FFmpeg timed out after '+Math.round(timeoutMs/1000)+'s and was stopped. Try a shorter clip or lower quality.'))}},timeoutMs);
@@ -875,7 +932,7 @@ app.whenReady().then(()=>{
   if(process.platform!=='win32')console.warn('Wicked Clips is intended for Windows; video capture/audio loopback needs Windows validation.');
   if(!app.requestSingleInstanceLock()){app.quit();return}
   app.on('second-instance',()=>openWindow());settings=normalizeSettings(DEFAULT_SETTINGS,read(settingsFile(),{}));captureDesired=!!(settings.autoStart&&!settings.gameMode);clips=sanitizeCatalog(read(catalogFile(),[]));loadTrash();
-  setCaptureHandler();makeCaptureWindow();if(!process.argv.includes('--hidden'))makeWindow();
+  setCaptureHandler();sweepOrphanBufferDirs().catch(()=>{});makeCaptureWindow();if(!process.argv.includes('--hidden'))makeWindow();
   session.defaultSession.setPermissionRequestHandler((contents,permission,callback)=>{
     // Only the bundled local capture view gets display / microphone permission.
     const trusted=!!captureWin&&!captureWin.isDestroyed()&&contents.id===captureWin.webContents.id;
@@ -883,13 +940,13 @@ app.whenReady().then(()=>{
   });
   makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>{enforceRetention().catch(()=>{})},5*60*1000).unref();setImmediate(()=>{enforceRetention().catch(()=>{})});setInterval(()=>{const anyVisible=[win,side].some(w=>w&&!w.isDestroyed()&&w.isVisible());if(anyVisible)send('health',captureHealth)},2000).unref();app.on('activate',()=>openWindow());startUpdates();
 }).catch(e=>{dialog.showErrorBox('Wicked Clips',error(e));app.quit()});
-app.on('before-quit',()=>{shouldQuit=true;for(const cmd of activeFfmpeg){try{cmd.kill()}catch{}}releaseOcrWorker().catch(()=>{});if(engine){try{engine.audioChild?.kill()}catch{};try{engine.child.stdin.end()}catch{};const child=engine.child;setTimeout(()=>{try{child.kill()}catch{}},2500).unref?.()}});app.on('will-quit',()=>globalShortcut.unregisterAll());
+app.on('before-quit',()=>{shouldQuit=true;releaseOcrWorker().catch(()=>{});if(engine){try{engine.child.stdio[3]?.end()}catch{};try{engine.child.stdin.end()}catch{}}for(const cmd of activeChildren){try{cmd.kill()}catch{}}setTimeout(()=>{for(const cmd of activeChildren){try{cmd.kill('SIGKILL')}catch{}}},2500).unref?.()});app.on('will-quit',()=>globalShortcut.unregisterAll());
 // Hiding to tray closes the last window but must not quit the app. Tray Quit sets
 // shouldQuit first, so an explicit quit still proceeds normally.
 app.on('window-all-closed',e=>{if(!shouldQuit)e.preventDefault()});
 function outputDevices(){return new Promise(resolve=>{
   if(!nativeAudioAvailable()){resolve({available:false,devices:[{id:'default',name:'Follow Windows default output (Electron loopback)',default:true}],note:'Per-device capture needs the WickedAudio helper included in a Windows build.'});return}
-  const proc=spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']});let data='',err='';const timeout=setTimeout(()=>{proc.kill();resolve({available:false,devices:[],note:'Audio device lookup timed out.'})},5000);
+  const proc=registerChild(spawn(audioPath(),['devices'],{windowsHide:true,stdio:['ignore','pipe','pipe']}));let data='',err='';const timeout=setTimeout(()=>{proc.kill();resolve({available:false,devices:[],note:'Audio device lookup timed out.'})},5000);
   proc.stdout.on('data',b=>{data=(data+b.toString()).slice(0,100000)});proc.stderr.on('data',b=>{err=(err+b.toString()).slice(-500)});
   proc.on('error',e=>{clearTimeout(timeout);resolve({available:false,devices:[],note:error(e)})});proc.on('close',code=>{clearTimeout(timeout);try{const parsed=JSON.parse(data);if(code!==0||!Array.isArray(parsed.devices))throw Error(err||'Invalid audio device response');resolve({available:true,devices:[{id:'default',name:'Follow Windows default playback output',default:true},...parsed.devices],note:'WASAPI loopback captures playback from the selected output device.'})}catch(e){resolve({available:false,devices:[],note:error(e)})}})
 })}
@@ -902,7 +959,7 @@ function diagnostics(){const m=metrics();return {
   audioBackend:backend,nativeAudio:nativeAudioAvailable(),captureHealth,restartCount,lastCrashReason,lastSaveError,
   captureDesired,recording,gameMode:!!settings.gameMode,
   userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,storageCapGB:Number(settings.storageCapGB)||0,lowResource:!!settings.lowResource,
-  packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length
+  packaged:app.isPackaged,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length,orphanSweepRemoved:[...orphanSweepRemoved],activeChildren:activeChildren.size
 }}
 async function testExport(){
   if(processing)throw Error('Wait for the current export to finish before running a test.');
@@ -915,7 +972,7 @@ async function testExport(){
     await ffmpeg(['-y','-i',src,'-map','0:v:0','-map','0:a?','-vf',`scale=w='min(${o.width},iw)':h=-2:flags=bicubic`,'-r',String(o.fps),...codecArgs(enc,Math.max(75,Math.floor(o.videoKbps))),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out]);
     const size=fs.statSync(out).size;
     return {ok:true,encoder:enc,ms:Date.now()-t0,bytes:size,targetBytes:o.targetBytes,withinLimit:size<=o.targetBytes};
-  }finally{processing=false;update();try{fs.rmSync(dir,{recursive:true,force:true})}catch{}}
+  }finally{processing=false;update();try{await fs.promises.rm(dir,{recursive:true,force:true})}catch{}}
 }
 ipcMain.on('capture-health',(ev,details)=>{if(captureWin&&!captureWin.isDestroyed()&&ev.sender===captureWin.webContents)captureHealth=details||{}});
 // The worker announces readiness only after its capture-command listener is installed.
@@ -954,24 +1011,24 @@ ipcMain.handle('highlights',(_e,id)=>findAudioHighlights(id));
 // Rename a saved clip on disk and in the catalog. Illegal path characters are
 // stripped and collisions get a _2 suffix, so a rename can never overwrite
 // another clip or escape the output folder.
-ipcMain.handle('rename-clip',(_e,id,name)=>{
+ipcMain.handle('rename-clip',async(_e,id,name)=>{
   const c=safeClip(id);if(activeClipPaths.has(c.path))throw Error('That clip is exporting right now. Wait for the export to finish.');
   const base=String(name??'').trim().replace(/[<>:"\/\\|?*\x00-\x1f]/g,'').replace(/\s+/g,' ').slice(0,120);
   const cleaned=base.replace(/[. ]+$/,'');if(!cleaned||/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(cleaned))throw Error('That name is reserved by Windows. Choose another name.');
   const target=unique(path.join(path.dirname(c.path),cleaned+path.extname(c.path)));
   // A no-op rename must not create a "_2" duplicate of the same file.
-  if(path.resolve(target)!==path.resolve(c.path)){fs.renameSync(c.path,target);c.path=target;c.name=path.basename(target)}
+  if(path.resolve(target)!==path.resolve(c.path)){await fs.promises.rename(c.path,target);c.path=target;c.name=path.basename(target)}
   write(catalogFile(),clips);send('library',listClips());
   return {id:c.id,name:c.name};
 });
-ipcMain.handle('delete-clip',async(_e,id)=>{const c=safeClip(id);if(activeClipPaths.has(c.path))throw Error('That clip is exporting right now. Wait for the export to finish.');const opts={message:'Delete this clip permanently?',detail:c.name,buttons:['Cancel','Delete'],defaultId:0,cancelId:0};const response=win&&!win.isDestroyed()?await dialog.showMessageBox(win,opts):await dialog.showMessageBox(opts);if(response.response!==1)return false;fs.unlinkSync(c.path);clips=clips.filter(x=>x.id!==id);write(catalogFile(),clips);send('library',listClips());return true});
+ipcMain.handle('delete-clip',async(_e,id)=>{const c=safeClip(id);if(activeClipPaths.has(c.path))throw Error('That clip is exporting right now. Wait for the export to finish.');const opts={message:'Delete this clip permanently?',detail:c.name,buttons:['Cancel','Delete'],defaultId:0,cancelId:0};const response=win&&!win.isDestroyed()?await dialog.showMessageBox(win,opts):await dialog.showMessageBox(opts);if(response.response!==1)return false;await fs.promises.unlink(c.path);clips=clips.filter(x=>x.id!==id);write(catalogFile(),clips);send('library',listClips());return true});
 // Recently Deleted is a recoverable middle ground between "remove from list" and
 // permanent delete. The file is moved into the output folder's hidden trash folder.
 ipcMain.handle('trash-clip',(_e,id)=>trashClip(id));
 ipcMain.handle('trash-list',()=>trashSnapshot());
 ipcMain.handle('trash-restore',(_e,id)=>restoreClip(id));
 ipcMain.handle('trash-delete',(_e,id)=>purgeTrash(id));
-ipcMain.handle('trash-empty',()=>{loadTrash();for(const t of trash.slice())purgeTrash(t.id);return trashSnapshot()});
+ipcMain.handle('trash-empty',async()=>{loadTrash();for(const t of trash.slice())await purgeTrash(t.id);return trashSnapshot()});
 ipcMain.handle('storage-stats',()=>storageStats());
 ipcMain.handle('copy-clip-path',(_e,id)=>{clipboard.writeText(safeClip(id).path);return true});
 ipcMain.handle('copy-clip-image',(_e,id)=>copyClipImage(id));

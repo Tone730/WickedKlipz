@@ -22,7 +22,7 @@ try {
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
-  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js'];
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js'];
 
 console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
 console.log('Files in ASAR     :', files.length || 'SKIP');
@@ -101,9 +101,34 @@ const audioHelperFromSource = (() => {
     && /48000/.test(cpp)
     && /vswhere/.test(build) && /vcvars64/.test(build)
     && /Build WickedAudio helper from source/.test(template)
+    && /node tools\/stage-ffmpeg\.js/.test(template)
+    && !/Copy-Item app\/node_modules\/ffmpeg-static/.test(template)
+    && fs.existsSync(path.join(root, 'tools', 'stage-ffmpeg.js'))
     && !/Require WickedAudio helper/.test(template)
     && !/upload\/master\/bin/.test(releasing)
     && /Nobody uploads any binary/.test(releasing);
+})();
+// Packaging contract: the helper is part of the main app, never a separate
+// install/run. electron-builder ships bin/WickedAudio.exe + bin/ffmpeg.exe
+// into resources/bin; main.js resolves exactly that path when packaged,
+// spawns it hidden + registered, and kills it on stop/quit.
+const audioBundledInApp = (() => {
+  const yml = fs.readFileSync(path.join(root, 'electron-builder.yml'), 'utf8');
+  const extra = yml.split('extraResources:')[1] || '';
+  const cpp = fs.readFileSync(path.join(root, 'native', 'WickedAudio', 'WickedAudio.cpp'), 'utf8');
+  return /from: bin/.test(extra) && /to: bin/.test(extra)
+    && /"ffmpeg\.exe"/.test(extra) && /"WickedAudio\.exe"/.test(extra)
+    && /app\.isPackaged\?path\.join\(process\.resourcesPath,'bin','WickedAudio\.exe'\)/.test(mainSrc)
+    && /registerChild\(spawn\(audioPath\(\),\['capture',deviceId\],\{stdio:\['ignore','pipe','pipe'\],windowsHide:true\}\)\)/.test(mainSrc)
+    && /registerChild\(spawn\(audioPath\(\),\['devices'\],\{windowsHide:true/.test(mainSrc)
+    && /for\(const cmd of activeChildren\)\{try\{cmd\.kill\(\)\}/.test(mainSrc)
+    && /stopChild\(ctx\.audioChild/.test(mainSrc)
+    && /planAudioRecovery/.test(mainSrc) && /startAudioSilence/.test(mainSrc)
+    && /nativeAudioBitrate\(settings\.lowResource\)/.test(mainSrc)
+    && /audioHelper:\{bundled:true/.test(mainSrc)
+    && /AUDCLNT_E_DEVICE_INVALIDATED/.test(cpp) && /return 3/.test(cpp)
+    && /Nothing to install or run separately/.test(overlaySrc)
+    && !/installer script/.test(mainSrc + overlaySrc + rendererSrc);
 })();
 for (const [label, ok] of [['Capture watchdog', reliability], ['Health telemetry', health], ['Quality presets', presets], ['Diagnostics panel', diagnostics], ['Bookmarks', bookmarks], ['GIF / vertical export', social], ['Batch export', batchExport], ['Frame-accurate trim', accurate], ['Clip bookmarks', clipBookmark], ['Clean capture UI', cleanCapture]]) {
   console.log(label.padEnd(20) + ':', ok ? 'OK' : 'FAIL');
@@ -346,7 +371,7 @@ for (const [label, ok] of [
   ['Unique DOM ids', uniqueDomIds], ['CSP inline styles', cspInlineStyleGone],
   ['Dead code removed', deadCodeGone],
   ['Dev FFmpeg excluded', ffmpegStaticExcluded], ['OCR unpack tree', ocrUnpackComplete],
-  ['Audio helper from source', audioHelperFromSource]
+  ['Audio helper from source', audioHelperFromSource], ['Audio bundled in main app', audioBundledInApp]
 ]) {
   console.log(label.padEnd(26) + ':', ok ? 'OK' : 'FAIL');
   if (!ok) process.exitCode = 1;
@@ -380,7 +405,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -577,6 +602,18 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
     return /node tools\/build-audio\.js/.test(template) && !/Upload it once/.test(template);
   })());
 
+  const ah = require('../app/lib/audio-helper');
+  eq('audio devices dedupe + disambiguate', ah.sanitizeAudioDevices([
+    { id: 'a', name: 'Speakers', default: true }, { id: 'b', name: 'Speakers' },
+    { id: 'a', name: 'Dupe id' }, { id: '', name: 'No id' }, { id: 'c' }, 'junk', null
+  ]).map(d => d.name), ['Speakers', 'Speakers (2)', 'Playback device']);
+  eq('audio devices non-array', ah.sanitizeAudioDevices('junk'), []);
+  check('audio device control-char id rejected', ah.sanitizeAudioDevices([{ id: 'x\u0001y', name: 'Bad' }]).length === 0);
+  eq('audio recovery respawns bounded', [0, 1, 2, 3, 9].map(n => ah.planAudioRecovery(n).action),
+    ['respawn-default', 'respawn-default', 'respawn-default', 'silence', 'silence']);
+  check('audio recovery delay grows', ah.planAudioRecovery(2).delayMs > ah.planAudioRecovery(0).delayMs);
+  eq('native bitrate low-resource', ah.nativeAudioBitrate(true), '96k');
+  eq('native bitrate normal', ah.nativeAudioBitrate(false), '128k');
   console.log('Unit tests        :', failed ? `FAIL ${failed}/${passed + failed}` : `OK ${passed}/${passed}`);
   if (failed) process.exitCode = 1;
 })().catch(e => { console.log('Unit tests        : FAIL', e && e.message || e); process.exitCode = 1; });

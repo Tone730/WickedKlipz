@@ -37,7 +37,9 @@ When signing is added, remove that line and configure `publisherName`.
    https://github.com/Tone730/WickedKlipz/new/master?filename=.github/workflows/release.yml
 
 That is all. **Nobody uploads any binary.** The workflow stages FFmpeg from
-the `ffmpeg-static` package and compiles `bin/WickedAudio.exe` from the
+the `ffmpeg-static` package (`tools/stage-ffmpeg.js` — runs the package's
+`install.js` explicitly if its postinstall download didn't happen in CI,
+then proves `bin/ffmpeg.exe -version` runs) and compiles `bin/WickedAudio.exe` from the
 clean-room source in `native/WickedAudio/` (`tools/build-audio.js`, MSVC on
 the Windows runner), then refuses to publish if either binary is missing.
 

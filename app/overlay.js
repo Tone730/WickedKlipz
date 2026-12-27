@@ -48,7 +48,7 @@ async function refreshAudioDevices(){
   for(const item of result.devices||[])select.add(new Option(item.name+(item.default&&item.id!=='default'?' • system default':''),item.id));
   if(!select.options.length)select.add(new Option('No output device detected','default'));
   select.value=[...select.options].some(x=>x.value===previous)?previous:'default';
-  $('audioDeviceHint').textContent=result.available?'Windows WASAPI: captures audio from the selected playback endpoint.':'Windows default audio only in this build. Specific headphones/speakers need the bundled audio helper.';
+  $('audioDeviceHint').textContent=result.available?'Included in Wicked Clips: captures audio from the selected headphones/speakers. Nothing to install or run separately.':'Windows default audio only in this build.';
 }
 async function refreshClips(){clips=await window.wicked.clips();renderClips()}
 function renderClips(){const list=$('sideClipList');list.replaceChildren();$('clipCount').textContent=clips.length+' CLIPS';if(!clips.length){const p=document.createElement('p');p.className='empty-list';p.textContent='No clips yet. Save a replay without leaving your game.';list.appendChild(p)}

@@ -6,6 +6,13 @@ audio does not need this helper (Electron loopback covers it); if the helper
 is ever missing from a build, the app falls back to the default output and
 says so instead of failing or recording silence.
 
+It is bundled inside the main app (`resources/bin/WickedAudio.exe` via
+electron-builder `extraResources`) and is only ever spawned/killed by
+`app/main.js` — hidden window, registered for quit cleanup. Users never
+install or run it separately. Exit code 3 means the device went away
+(unplugged/switched); the main app then respawns onto the Windows default
+output (bounded retries, silence fed meanwhile) so recording continues.
+
 Source: `WickedAudio.cpp`, written from scratch against the public Windows
 Core Audio APIs. No recovered binary is used, shipped, or uploaded by hand.
 

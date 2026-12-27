@@ -44,9 +44,10 @@ jobs:
       - name: Stage FFmpeg from ffmpeg-static
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force bin | Out-Null
-          Copy-Item app/node_modules/ffmpeg-static/ffmpeg.exe bin/ffmpeg.exe -Force
-          & bin/ffmpeg.exe -version | Select-Object -First 1
+          # ffmpeg-static's postinstall download does not always run in CI
+          # (first dry run failed here); stage-ffmpeg.js runs its install.js
+          # explicitly when the binary is missing and proves bin/ffmpeg.exe runs.
+          node tools/stage-ffmpeg.js
 
       - name: Build WickedAudio helper from source
         shell: pwsh

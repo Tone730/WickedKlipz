@@ -1,0 +1,82 @@
+# Wicked Clips release workflow — TEMPLATE.
+# This file does nothing in docs/. To activate it, create
+# .github/workflows/release.yml in this repo and paste this whole file in.
+# See docs/RELEASING.md for the one-time steps.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish installer + latest.yml to the GitHub Release for this version"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Tag must match package version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match package.json version v$version. Bump the version or fix the tag."
+          }
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm run deps:app
+
+      - name: Stage FFmpeg from ffmpeg-static
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item app/node_modules/ffmpeg-static/ffmpeg.exe bin/ffmpeg.exe -Force
+          & bin/ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Require WickedAudio helper
+        shell: pwsh
+        run: |
+          if (-not (Test-Path bin/WickedAudio.exe) -or (Get-Item bin/WickedAudio.exe).Length -eq 0) {
+            throw "bin/WickedAudio.exe is missing. It has no source in this repo (recovered helper for per-device audio). Upload it once to the bin/ folder on GitHub, then re-run. Refusing to publish an installer without it."
+          }
+
+      - name: Verify (binaries required)
+        shell: pwsh
+        env:
+          WC_REQUIRE_BIN: "1"
+        run: npm run verify
+
+      - name: Build installer (no publish)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == false
+        run: npx electron-builder --win --x64 --config electron-builder.yml --publish never
+
+      - name: Build and publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.publish == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --x64 --config electron-builder.yml --publish always
+
+      - name: Upload installer artifact (test builds)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == false
+        uses: actions/upload-artifact@v4
+        with:
+          name: WickedClips-Setup
+          path: |
+            dist/*.exe
+            dist/latest.yml
+          if-no-files-found: error

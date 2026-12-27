@@ -22,7 +22,7 @@ try {
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
-  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js'];
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js'];
 
 console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
 console.log('Files in ASAR     :', files.length || 'SKIP');
@@ -337,14 +337,14 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
 // ---- Executed unit tests (pure logic) + syntax compile + version consistency ----
 // Regex guards above encode regression history; these actually run the code, so a
 // behavior break fails CI even when every string is still present.
-{
+;(async () => {
   const vm = require('node:vm');
   let passed = 0, failed = 0;
   const check = (name, cond) => { if (cond) passed++; else { failed++; console.log('  UNIT FAIL:', name); } };
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -406,6 +406,75 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('source tagging wired', /source:\(liveSource/.test(mainSrc) && /c\.source/.test(rendererSrc));
   check('feature research doc present', fs.existsSync(path.join(root,'docs','FEATURE-RESEARCH.md')));
 
+
+  // Phase 3: executed reliability tests (child shutdown, orphan sweep planning,
+  // async moves, restart intent, settings dirty tracking) + wiring guards.
+  const rel = require('../app/lib/reliability');
+  const { EventEmitter } = require('node:events');
+  const mockChild = (onEnd) => { const c = new EventEmitter(); c.exitCode = null; c.signalCode = null; c.killed = [];
+    c.stdin = { end: () => onEnd && onEnd(c) }; c.stdio = [c.stdin, null, null, { end() {} }];
+    c.kill = (sig) => { c.killed.push(sig || 'SIGTERM'); c.exitCode = null; c.signalCode = sig || 'SIGTERM'; c.emit('close', null, c.signalCode); };
+    return c; };
+  const graceful = await rel.stopChild(mockChild(c => { c.exitCode = 0; c.emit('close', 0, null); }), { graceMs: 1000 });
+  check('stopChild graceful exit', graceful.code === 0 && graceful.forced === false);
+  const hung = mockChild(null);
+  const forced = await rel.stopChild(hung, { graceMs: 30, killMs: 30 });
+  check('stopChild kills hung child', forced.forced === true && hung.killed.length >= 1);
+  const already = mockChild(null); already.exitCode = 3;
+  check('stopChild already exited', (await rel.stopChild(already)).code === 3);
+  check('recordStop waits for encoder', /await Promise\.all\(\[stopChild\(ctx\.child/.test(mainSrc) && /registerChild\(spawn\(ffmpegPath/.test(mainSrc) && /activeChildren/.test(mainSrc));
+  check('quit kills registered children', /for\(const cmd of activeChildren\)\{try\{cmd\.kill\(\)/.test(mainSrc));
+
+  const now = 1800000000000, old = now - 3600000;
+  const sweep = rel.planOrphanSweep([
+    { name: 'session_' + old, path: '/buf/session_' + old, mtimeMs: old, isDirectory: true, isSymlink: false },
+    { name: 'session_' + now, path: '/buf/session_' + now, mtimeMs: now, isDirectory: true, isSymlink: false },
+    { name: 'session_' + (old - 1000), path: '/buf/active', mtimeMs: old, isDirectory: true, isSymlink: false },
+    { name: 'my-clips', path: '/buf/my-clips', mtimeMs: old, isDirectory: true, isSymlink: false },
+    { name: 'session_' + (old - 2000), path: '/buf/link', mtimeMs: old, isDirectory: true, isSymlink: true },
+    { name: 'session_' + (old - 3000), path: '/buf/fresh-mtime', mtimeMs: now, isDirectory: true, isSymlink: false },
+  ], { now, activePaths: ['/buf/active'] });
+  eq('orphan sweep removes only stale orphan', sweep.remove.map(e => e.name), ['session_' + old]);
+  check('orphan sweep wired at startup', /sweepOrphanBufferDirs\(\)\.catch/.test(mainSrc) && /orphanSweepRemoved/.test(mainSrc));
+
+  const tmpDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'wc-move-'));
+  try {
+    const srcA = path.join(tmpDir, 'a.bin'), dstA = path.join(tmpDir, 'sub', 'a.bin');
+    fs.writeFileSync(srcA, Buffer.alloc(100000, 7));
+    const renamed = await rel.moveFile(srcA, dstA);
+    check('moveFile rename path', renamed.copied === false && fs.statSync(dstA).size === 100000 && !fs.existsSync(srcA));
+    const srcB = path.join(tmpDir, 'b.bin'), dstB = path.join(tmpDir, 'sub2', 'b.bin');
+    fs.writeFileSync(srcB, Buffer.alloc(200000, 9));
+    let progress = [];
+    const copied = await rel.moveFile(srcB, dstB, { forceCopy: true, onProgress: (d, t) => progress.push([d, t]) });
+    check('moveFile streamed copy + progress', copied.copied === true && fs.statSync(dstB).size === 200000 && !fs.existsSync(srcB)
+      && progress.length > 0 && progress[progress.length - 1][0] === 200000);
+    check('moveFile leaves no .part', !fs.readdirSync(path.join(tmpDir, 'sub2')).some(n => n.endsWith('.part')));
+    const srcC = path.join(tmpDir, 'c.bin'); fs.writeFileSync(srcC, 'keep me');
+    let moveFailed = false;
+    try { await rel.moveFile(srcC, path.join(tmpDir, 'sub', 'a.bin', 'nested.bin'), { forceCopy: true }); } catch { moveFailed = true; }
+    check('moveFile failure preserves source', moveFailed && fs.existsSync(srcC));
+  } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+  check('trash/restore async, no sync copy', !/fs\.copyFileSync/.test(mainSrc) && /async function trashClip/.test(mainSrc)
+    && /async function restoreClip/.test(mainSrc) && /moveProgress\('Moving clip/.test(mainSrc)
+    && /activeClipPaths\.has\(c\.path\)/.test(mainSrc) && /movingClipIds/.test(mainSrc));
+
+  check('auto-restart intent matrix',
+    rel.shouldAutoRestart({ captureDesired: true, wasRecording: true }) === true
+    && rel.shouldAutoRestart({ captureDesired: true, wasRecording: true, gameMode: true }) === false
+    && rel.shouldAutoRestart({ captureDesired: false, wasRecording: true }) === false
+    && rel.shouldAutoRestart({ captureDesired: true, wasRecording: false }) === false
+    && rel.shouldAutoRestart({ captureDesired: true, wasRecording: true, shouldQuit: true }) === false);
+  check('restart timers recheck intent', (mainSrc.match(/shouldAutoRestart\(\{shouldQuit,gameMode:gameModeActive\(\),captureDesired/g) || []).length >= 2);
+
+  check('settings dirty logic',
+    rel.shouldApplySetting(new Set(['settingsFps']), 'settingsFps') === false
+    && rel.shouldApplySetting(new Set(['settingsFps']), 'settingsQuality') === true
+    && rel.shouldApplySetting(new Set(), 'settingsFps', 'settingsFps') === false);
+  check('settings dirty wired in renderer', /const dirtySettings=new Set\(\)/.test(rendererSrc)
+    && /settingsFieldDirty\(id\)/.test(rendererSrc) && /dirtySettings\.clear\(\)/.test(rendererSrc)
+    && /Unsaved changes/.test(rendererSrc) && /your edits are still here/.test(rendererSrc));
+
   console.log('Unit tests        :', failed ? `FAIL ${failed}/${passed + failed}` : `OK ${passed}/${passed}`);
   if (failed) process.exitCode = 1;
-}
+})().catch(e => { console.log('Unit tests        : FAIL', e && e.message || e); process.exitCode = 1; });

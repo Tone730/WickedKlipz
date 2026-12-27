@@ -11,7 +11,7 @@ Wicked Clips is a Windows desktop replay recorder and screenshot tool (Electron)
 - **Game Mode**: pauses capture, silences alerts, and releases hotkeys except resume.
 - **Clip library**: preview, rename, favorite, trash/restore, batch export, and storage breakdown.
 - **Exports**: Discord MP4, GIF, and 9:16 vertical exports with optional frame-accurate trim.
-- **Screenshots**: frozen-frame region/full/window capture with annotation and local OCR.
+- **Screenshots**: side-panel Shots tab (full screen one-tap, region, window, recent shots) plus a frozen-frame selector with pen/arrow/box/highlighter/blur/numbered steps/text annotation, undo/redo, PNG/JPG save, optional cursor and capture delay, and local OCR. Screenshots work while replay is in standby and never start it; stills share through the Discord-ready (under 20 MB) and cloud-link flows.
 - **Diagnostics**: live capture health, encoder/backend info, export test, and copyable report.
 - **Updates**: automatic check with in-app banner, one-click download and restart-to-install (Settings → Updates).
 - **Low-resource mode** (Settings, off by default): lower capture bitrate, larger chunks, slower background checks and lighter exports for gaming on modest PCs.

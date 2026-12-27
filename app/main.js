@@ -1,21 +1,42 @@
 'use strict';
+// Last-resort guards FIRST, before Electron or any other require: a pipe whose
+// reader died reports write EPIPE asynchronously, and with no handler that is
+// Electron's "Uncaught Exception" dialog. Recoverable pipe errors (the other
+// end is simply gone; the owning subsystem already recovers) are logged to
+// Diagnostics only — never a dialog, never a scary notice. Anything else
+// keeps the plain notice. pipe-guard is pure Node so this is safe pre-app.
+const {isRecoverablePipeError,classifyFatal,guardStream,guardChild,safeWrite,safeEnd}=require('./lib/pipe-guard');
+let _fatalNotified=0,lastCrashReason='';
+const error=e=>e instanceof Error?e.message:String(e);
+function reportFatal(kind,e){
+  try{
+    if(classifyFatal(e)==='recoverable-pipe'){
+      lastCrashReason='recoverable pipe error: '+error(e);
+      console.warn('Wicked Clips '+kind+' (recoverable pipe, ignored):',error(e));
+      return;
+    }
+    console.error('Wicked Clips '+kind+':',e);
+    lastCrashReason=kind+': '+error(e);
+    const now=Date.now();
+    if(now-_fatalNotified>5000){_fatalNotified=now;try{notice('Wicked Clips recovered','An internal error was caught: '+error(e).slice(0,180))}catch{}}
+  }catch{}
+}
+process.on('uncaughtException',e=>reportFatal('uncaughtException',e));
+process.on('unhandledRejection',e=>reportFatal('unhandledRejection',e));
+// A closed console/redirected stdout is itself an EPIPE source.
+guardStream(process.stdout);guardStream(process.stderr);
 const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Menu,Notification,dialog,shell,screen,clipboard,ClipboardItem,nativeImage}=require('electron');
 const fs=require('node:fs'),https=require('node:https'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
 const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix,sanitizeClipLabel,sanitizeClipTags}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
-const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart}=require('./lib/reliability');
+const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart,shouldStartCaptureOnOpen,createRestartBudget,createNoticeThrottle}=require('./lib/reliability');
 const {sanitizeAudioDevices,planAudioRecovery,nativeAudioBitrate}=require('./lib/audio-helper');
 const {CATBOX_ENDPOINT,validateCloudUpload,parseCatboxResponse,multipartParts}=require('./lib/cloud');
 const {DISCORD_TARGET_MB,DISCORD_TARGET_BYTES,fitsDiscordFree,nextRetryKbps,discordReadyLabel}=require('./lib/share');
 const {zipStored,splitParts,partName,rejoinNote}=require('./lib/zip');
+const {clampRect:clampShotRect,displayCaptureSize,cursorToSource,shotFormat,shotQuality,shotMode:validShotMode,sanitizeShotLabel,shotFileName,planShotShare,isOwnWindowTitle}=require('./lib/screenshot');
 app.setAppUserModelId('com.wickeddevelopment.clips');
-// Last-resort guards: log unexpected errors and keep the app alive instead of crashing.
-// The capture worker has its own render-process-gone recovery; this catches everything else.
-let _fatalNotified=0;
-function reportFatal(kind,e){try{console.error('Wicked Clips '+kind+':',e);lastCrashReason=kind+': '+error(e);const now=Date.now();if(now-_fatalNotified>5000){_fatalNotified=now;notice('Wicked Clips recovered','An internal error was caught: '+error(e).slice(0,180))}}catch{}}
-process.on('uncaughtException',e=>reportFatal('uncaughtException',e));
-process.on('unhandledRejection',e=>reportFatal('unhandledRejection',e));
 // The capture worker is an intentionally hidden renderer: Windows sees it as occluded
 // even while it is recording. These switches keep that ONE renderer alive and on time;
 // they are not a general "run everything fast" hack. Interactive UI windows are closed
@@ -36,7 +57,6 @@ const settingsFile=()=>path.join(pathBase(),'settings.json');
 const catalogFile=()=>path.join(pathBase(),'clips.json');
 let ensuredOutputDir='';
 const outputDir=()=>{const d=settings.output||path.join(app.getPath('videos'),'Wicked Clips');if(d!==ensuredOutputDir){fs.mkdirSync(d,{recursive:true});ensuredOutputDir=d}return d};
-const error=e=>e instanceof Error?e.message:String(e);
 function read(file,defaultValue){try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch{return defaultValue}}
 function write(file,data){fs.mkdirSync(path.dirname(file),{recursive:true});const tmp=file+'.'+process.pid+'.tmp';try{fs.writeFileSync(tmp,JSON.stringify(data,null,2));fs.renameSync(tmp,file)}catch(e){try{fs.unlinkSync(tmp)}catch{}throw e}}
 function unique(file){let i=2,result=file;while(fs.existsSync(result)){const p=path.parse(file);result=path.join(p.dir,p.name+'_'+i+++p.ext)}return result}
@@ -62,6 +82,9 @@ let settings={...DEFAULT_SETTINGS},clips=[],win=null,captureWin=null,captureRead
 // It never opens a live capture stream. The only global hook is the user-configurable
 // screenshot hotkey, approved for this build; all selector controls stay inside the window.
 let screenshotWin=null,screenshotFrame=null,screenshotBusy=false,screenshotCommitting=false,screenshotSuspended=false,screenshotReadyTimer=null,screenshotGeneration=0;
+// Phase 9: which mode the selector opens in (panel button or saved default)
+// and whether the side panel was open, so it can be restored exactly after.
+let screenshotInitialMode='region',sideRestoreAfterShot=false;
 // Fire-and-forget capture commands issued before the hidden worker has finished loading
 // are queued here and flushed when it announces capture-ready. Without this, an early
 // preset click or Save Replay from the tray is delivered to a document with no listener.
@@ -73,13 +96,24 @@ let lastSaveError='',dashboardRestarts=[];
 // in-flight start and let the rolling buffer keep running through a game.
 let captureDesired=false,gameModeResumeCapture=false;
 // Telemetry, in-session bookmarks and auto-restart bookkeeping for the health/reliability pass.
-let captureHealth={},bookmarks=[],restartLog=[],restartCount=0,lastCrashReason='';
+let captureHealth={},bookmarks=[],restartCount=0;
+// ONE budget for every capture recovery path + one notice throttle: a crash
+// loop must end in standby with a single plain notice, not rotate through
+// restart paths toasting each time.
+const restartBudget=createRestartBudget({max:3,windowMs:300000});
+let lastRestartDelayMs=700;
+const noticeThrottle=createNoticeThrottle({windowMs:60000});
 // Registry of every helper process we spawn (segment FFmpeg, audio helper, export
 // FFmpeg, one-off probes) so quit/restart can never leak one. Export FFmpeg also
 // sits in activeFfmpeg, which is the cancel-export set — the recorder must NOT be
 // in that set or cancelling an export would kill the replay buffer.
 const activeChildren=new Set();let orphanSweepRemoved=[];
-function registerChild(child){if(!child)return child;activeChildren.add(child);const drop=()=>activeChildren.delete(child);child.once('close',drop);child.once('error',drop);return child}
+function registerChild(child){if(!child)return child;activeChildren.add(child);
+  // Every stdio pipe gets an error listener the moment the child exists: an
+  // async EPIPE on an unguarded pipe is an uncaught exception + dialog.
+  // Specific handlers (audio pipe, capture stdin) subscribe on top of this.
+  guardChild(child,e=>{if(!isRecoverablePipeError(e))console.warn('Wicked Clips child pipe:',error(e))});
+  const drop=()=>activeChildren.delete(child);child.once('close',drop);child.once('error',drop);return child}
 const audioPath=()=>app.isPackaged?path.join(process.resourcesPath,'bin','WickedAudio.exe'):path.join(__dirname,'native','WickedAudio','publish','WickedAudio.exe');
 const nativeAudioAvailable=()=>process.platform==='win32'&&fs.existsSync(audioPath());
 let backend='default-loopback';
@@ -89,15 +123,15 @@ let lastAudioError='',lastAudioDevice='',audioRecoveriesTotal=0;
 function send(channel,data){for(const target of [win,side])if(target&&!target.isDestroyed()&&!target.webContents.isDestroyed())target.webContents.send(channel,data)}
 // Fire-and-forget command to the hidden capture worker (used for the save chime).
 function captureCommand(payload){if(captureWin&&!captureWin.isDestroyed()&&!captureWin.webContents.isDestroyed())try{captureWin.webContents.send('capture-command',payload)}catch{}}
-function state(){const m=metrics();return {settings,recording,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:ffmpegPresent(),version:app.getVersion(),lowResource:!!settings.lowResource,captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,lastSaveError,presets:QUALITY_PRESETS}}
+function state(){const m=metrics();return {settings,recording,captureDesired,standby:!recording&&!captureDesired,liveSource,audioActive,processing,hotkeyStatuses,queued:saveTasks,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,libraryMB:Math.round(clips.reduce((sum,c)=>sum+(+c.size||0),0)/1048576),audioBackend:backend,nativeAudioAvailable:nativeAudioAvailable(),encoder:'Capture worker • Export '+exportEncoder+' • OBS-free',ffmpegPresent:ffmpegPresent(),version:app.getVersion(),lowResource:!!settings.lowResource,captureHealth,bookmarkCount:bookmarks.length,restartCount,lastCrashReason,lastSaveError,presets:QUALITY_PRESETS}}
 let traySignature='';
-function update(){send('state',state());const sig=[recording,gameModeActive(),clips.length,settings.duration].join('|');if(sig!==traySignature){traySignature=sig;rebuildTray()}if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${gameModeActive()?'GAME MODE • paused':`${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`}`)}
+function update(){send('state',state());const sig=[recording,gameModeActive(),clips.length,settings.duration].join('|');if(sig!==traySignature){traySignature=sig;rebuildTray()}if(tray&&!tray.isDestroyed())tray.setToolTip(`Wicked Clips — ${gameModeActive()?'GAME MODE • paused':recording?'Recording': 'Standby — not recording'} • ${clips.length} clip${clips.length===1?'':'s'} • ${fmt(settings.duration)}s replay`)}
 // Game Mode is a deliberate, one-click "get out of my game" state: it stops the rolling
 // buffer, silences every toast/notification, releases global hotkeys (so game keys are
 // never intercepted) and keeps the side panel out of the way. It is fully reversible.
 const gameModeActive=()=>!!settings.gameMode;
 function requestCaptureStop(){captureDesired=false;try{dispatchCapture({action:'stop'})}catch(e){notice('Capture control failed',error(e))}}
-function requestCaptureStart(){captureDesired=true;try{dispatchCapture({action:'start'})}catch(e){notice('Capture control failed',error(e))}}
+function requestCaptureStart(){captureDesired=true;try{if(!captureWin||captureWin.isDestroyed())makeCaptureWindow();dispatchCapture({action:'start'})}catch(e){notice('Capture control failed',error(e))}}
 function applyGameMode(){
   if(gameModeActive()){
     gameModeResumeCapture=captureDesired;
@@ -119,6 +153,10 @@ function toggleGameMode(){
   update();
 }
 function notice(title,body='',onScreen=true){
+  // Spam guard: the same incident (signature with digits normalized) shows
+  // at most once per minute across DOM toast, OS toast and overlay window.
+  // Suppressed repeats are counted in Diagnostics, never shown.
+  if(!noticeThrottle.shouldShow(title,body))return;
   // While recording, every visible surface is part of the captured desktop. Windows OS
   // toasts, our own toast window, AND the dashboard's in-app DOM toast all get baked into
   // saved clips. Keep the event flowing (so the library/clip counters still update) but
@@ -154,7 +192,17 @@ function makeWindow(){
 }
 // Rate-limit automatic recovery so a genuinely broken build cannot spin in a
 // crash/restart loop that floods notifications and burns CPU during a session.
-function allowRestart(){const now=Date.now();restartLog=restartLog.filter(t=>now-t<300000);if(restartLog.length>=3)return false;restartLog.push(now);restartCount++;return true}
+// Every path (worker gone, encoder close, audio pipe, overload, helper
+// respawn) draws from this one budget; delays back off 0.7s -> 2s -> 5s.
+function allowRestart(){const r=restartBudget.tryAcquire();if(!r.allowed)return false;lastRestartDelayMs=r.delayMs;restartCount++;return true}
+// Budget exhausted: stop to standby, clear intent so nothing resurrects
+// capture, and say it once in plain words. Manual Start still works.
+function stopToStandby(reason){
+  captureDesired=false;gameModeResumeCapture=false;recording=false;audioActive=false;
+  lastCrashReason=reason;
+  notice('Capture stopped',`${reason} Auto-restart paused after repeated failures — Wicked Clips is in standby and not recording. Press Start when you want to record again.`);
+  update();
+}
 function rejectPendingCaptures(reason){for(const [id,req] of captureRequests){clearTimeout(req.timer);try{req.reject(Error(reason))}catch{}}captureRequests.clear()}
 function restartCaptureWorker(reason,wasRecording){
   // Destroy the dead renderer before rebuilding. Leaving it registered leaked a
@@ -167,7 +215,7 @@ function restartCaptureWorker(reason,wasRecording){
     // Returning first left every captureRequest pending until its own timeout and
     // left no worker at all for later commands.
     rejectPendingCaptures('Capture worker was restarted.');recordStop().catch(e=>notice('Capture stop failed',error(e)));
-    notice('Capture is unstable',`${reason} Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.`);return;
+    stopToStandby(reason);return;
   }
   lastCrashReason=reason;notice('Capture restarting',`${reason} Rebuilding the capture worker automatically…`,false);
   rejectPendingCaptures('Capture worker was restarted.');recordStop().catch(e=>notice('Capture stop failed',error(e)));
@@ -175,7 +223,7 @@ function restartCaptureWorker(reason,wasRecording){
       // Recheck intent at fire time: Game Mode or a manual stop during the
       // restart window must never resurrect capture the user paused.
       if(!shouldAutoRestart({shouldQuit,gameMode:gameModeActive(),captureDesired,wasRecording})){update();return}
-      dispatchCapture({action:'start'})}catch(e){notice('Capture restart failed',error(e))}},700);update()}catch(e){notice('Capture restart failed',error(e))}},600)
+      dispatchCapture({action:'start'})}catch(e){notice('Capture restart failed',error(e))}},lastRestartDelayMs);update()}catch(e){notice('Capture restart failed',error(e))}},600)
 }
 function makeCaptureWindow(){
   captureReady=false;
@@ -205,6 +253,26 @@ function toggleSide(){if(side&&!side.isDestroyed()&&side.isVisible())slide(false
 // Screenshot v2: capture one frame from the display under the cursor BEFORE the selector
 // exists, then show a frameless window over that display with the frozen frame as a backdrop.
 // Cropping happens in main from the original nativeImage, so region coordinates stay exact.
+// The side panel is content-protected (excluded from capture), but hiding it
+// before any screenshot is belt-and-braces: it can never cover the selector,
+// appear in a window thumbnail, or sit in the shot on a driver that ignores
+// content protection. It is restored exactly as it was afterwards. This path
+// never touches the replay buffer: screenshots work in capture standby and
+// never start recording.
+function hideSideForShot(){
+  if(side&&!side.isDestroyed()&&side.isVisible()){
+    sideRestoreAfterShot=true;
+    if(sideAnimation){clearInterval(sideAnimation);sideAnimation=null}
+    try{side.hide()}catch{}
+  }
+}
+function restoreSideAfterShot(){
+  if(!sideRestoreAfterShot)return;
+  sideRestoreAfterShot=false;
+  if(side&&!side.isDestroyed()&&!shouldQuit){
+    try{side.setBounds(sideBounds(true));side.showInactive();side.setAlwaysOnTop(true)}catch{}
+  }
+}
 function closeScreenshot(){
   // Invalidate any open that is still awaiting a desktop frame so a late frame cannot
   // resurrect a selector the user already cancelled.
@@ -213,6 +281,7 @@ function closeScreenshot(){
   const old=screenshotWin;screenshotWin=null;screenshotFrame=null;screenshotBusy=false;screenshotCommitting=false;screenshotSuspended=false;
   releaseOcrWorker().catch(()=>{});
   if(old&&!old.isDestroyed())try{old.destroy()}catch{}
+  restoreSideAfterShot();
 }
 // A hung capture (or a renderer that never reports ready) must never leave the app
 // believing screenshot mode is open with no visible, controllable window.
@@ -222,7 +291,7 @@ function withTimeout(promise,ms,message){
 }
 async function captureScreenshotFrame(){
   const display=screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-  const size={width:Math.max(1,Math.round(display.bounds.width*display.scaleFactor)),height:Math.max(1,Math.round(display.bounds.height*display.scaleFactor))};
+  const size=displayCaptureSize(display.bounds,display.scaleFactor);
   const raw=await desktopCapturer.getSources({types:['screen'],thumbnailSize:size});
   const screens=raw.filter(s=>s.id.startsWith('screen:'));
   const source=screens.find(s=>String(s.display_id)===String(display.id))||screens.find(s=>s.id===`screen:${display.id}:0`)||screens[0];
@@ -232,21 +301,36 @@ async function captureScreenshotFrame(){
   const png=image.toPNG();
   if(!png.length)throw Error('The frozen screenshot frame could not be encoded.');
   const actual=image.getSize();
-  return {image,dataUrl:'data:image/png;base64,'+png.toString('base64'),width:actual.width,height:actual.height,bounds:{...display.bounds}};
+  return {image,dataUrl:'data:image/png;base64,'+png.toString('base64'),width:actual.width,height:actual.height,bounds:{...display.bounds},cursor:cursorToSource(screen.getCursorScreenPoint(),display.bounds,actual)};
 }
-async function openScreenshot(){
-  if(screenshotBusy)return;
+async function openScreenshot(modeOverride){
+  if(screenshotBusy){
+    // Pressing again during the capture delay cancels the pending shot.
+    screenshotGeneration++;restoreSideAfterShot();return;
+  }
   if(screenshotWin&&!screenshotWin.isDestroyed()){
     // Hotkey/button is a real toggle: pressing it again is a guaranteed way out even
     // if the renderer is wedged. A hidden window is still closed, never silently focused.
     closeScreenshot();return;
   }
   screenshotBusy=true;
+  screenshotInitialMode=validShotMode(modeOverride,settings.shotMode);
   const generation=++screenshotGeneration;
   let current=null;
   try{
+    hideSideForShot();
+    const delay=[0,3,5,10].includes(+settings.shotDelay)?+settings.shotDelay:0;
+    if(delay>0){
+      notice(`Screenshot in ${delay}s`,'Panel hidden — set up your shot. Press the screenshot key again to cancel.',false);
+      await new Promise(r=>setTimeout(r,delay*1000));
+      if(generation!==screenshotGeneration)return;
+    }else if(sideRestoreAfterShot){
+      // Give the hidden panel a beat to actually leave the screen.
+      await new Promise(r=>setTimeout(r,120));
+      if(generation!==screenshotGeneration)return;
+    }
     const frame=await withTimeout(captureScreenshotFrame(),15000,'Screen capture timed out. Please try again.');
-    if(generation!==screenshotGeneration)return;
+    if(generation!==screenshotGeneration){restoreSideAfterShot();return}
     current=new BrowserWindow({...frame.bounds,frame:false,transparent:true,resizable:false,movable:false,minimizable:false,maximizable:false,fullscreenable:false,skipTaskbar:true,show:false,alwaysOnTop:true,backgroundColor:'#00000000',webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});
     screenshotWin=current;screenshotFrame=frame;
     current.setContentProtection(true);
@@ -277,30 +361,35 @@ async function openScreenshot(){
   }finally{screenshotBusy=false}
 }
 function screenshotSource(ev){return screenshotWin&&!screenshotWin.isDestroyed()&&ev.sender===screenshotWin.webContents}
-function clampScreenshotRect(rect,width,height){
-  const x=clamp(Math.round(Number(rect?.x)||0),0,width-1),y=clamp(Math.round(Number(rect?.y)||0),0,height-1);
-  const right=clamp(Math.round((Number(rect?.x)||0)+(Number(rect?.width)||0)),x+1,width);
-  const bottom=clamp(Math.round((Number(rect?.y)||0)+(Number(rect?.height)||0)),y+1,height);
-  return {x,y,width:right-x,height:bottom-y};
-}
+function clampScreenshotRect(rect,width,height){return clampShotRect(rect,width,height)}
 function clamp(n,min,max){return Math.max(min,Math.min(max,n))}
-async function finishScreenshotPng(png,width,height,copy=true,save=true){
+async function finishScreenshotPng(png,width,height,copy=true,save=true,opts={}){
   if(!png||!png.length)throw Error('The selected region produced an empty PNG.');
   if(png.length>96*1048576)throw Error('That screenshot is too large to save safely.');
   if(png.length<8||png[0]!==0x89||png[1]!==0x50||png[2]!==0x4e||png[3]!==0x47)throw Error('The selected region did not produce a valid PNG.');
   if(!copy&&!save)throw Error('Choose Copy or Save before confirming.');
-  let out=null,item=null,copied=false;
+  // Trust the encoded image over the requested crop for size reporting.
+  const actual=nativeImage.createFromBuffer(png).getSize();
+  if(actual.width>0&&actual.height>0){width=actual.width;height=actual.height}
+  const format=shotFormat(opts.format,settings.shotFormat);
+  const label=sanitizeShotLabel(opts.label??settings.shotLabel);
+  let out=null,item=null,copied=false,fileBytes=png;
+  if(save&&format==='jpg'){
+    fileBytes=nativeImage.createFromBuffer(png).toJPEG(shotQuality(opts.quality,settings.shotJpgQuality));
+    if(!fileBytes||!fileBytes.length)throw Error('That screenshot could not be encoded as JPG.');
+  }
   if(save){
-    out=unique(path.join(outputDir(),`Wicked_Shot_${new Date().toISOString().replace(/[:.]/g,'-')}_${width}x${height}.png`));
-    await fs.promises.writeFile(out,png);
-    item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:png.length,created:Date.now(),duration:0,kind:'still',markers:[]});
+    out=unique(path.join(outputDir(),shotFileName({label,width,height,format})));
+    await fs.promises.writeFile(out,fileBytes);
+    item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:fileBytes.length,created:Date.now(),duration:0,kind:'still',markers:[],label:label.replace(/_/g,' ')});
     enforceRetention().catch(()=>{});
   }
   if(copy)copied=await writeClipboardPng(png);
-  notice(save?'Screenshot saved':'Screenshot copied',`${width}×${height} PNG${save?(copy?(copied?' • copied to clipboard':' • clipboard unavailable'):' • saved to library'):(copied?' • copied to clipboard':' • clipboard unavailable')}`,false);
-  return {ok:true,copied,path:out,width,height,clip:item,saved:save};
+  const formatLabel=save?format.toUpperCase():'PNG';
+  notice(save?'Screenshot saved':'Screenshot copied',`${width}×${height} ${formatLabel}${save?(copy?(copied?' • copied to clipboard':' • clipboard unavailable'):' • saved to library'):(copied?' • copied to clipboard':' • clipboard unavailable')}`,false);
+  return {ok:true,copied,path:out,width,height,clip:item,saved:save,format};
 }
-async function commitScreenshot(rect,renderedPng,copy=true,save=true){
+async function commitScreenshot(rect,renderedPng,copy=true,save=true,opts={}){
   const shot=screenshotFrame;
   if(!shot)throw Error('The frozen screenshot frame is no longer available.');
   const crop=clampScreenshotRect(rect,shot.width,shot.height);
@@ -309,21 +398,69 @@ async function commitScreenshot(rect,renderedPng,copy=true,save=true){
   // annotations the untouched nativeImage crop stays pixel-exact.
   if(typeof renderedPng==='string'&&renderedPng.length>128*1048576)throw Error('That screenshot is too large to save safely.');
   const png=typeof renderedPng==='string'&&renderedPng.startsWith(prefix)?Buffer.from(renderedPng.slice(prefix.length),'base64'):shot.image.crop(crop).toPNG();
-  return finishScreenshotPng(png,crop.width,crop.height,copy,save);
+  return finishScreenshotPng(png,crop.width,crop.height,copy,save,opts);
 }
 async function screenshotWindowSources(){
   const sources=await desktopCapturer.getSources({types:['window'],thumbnailSize:{width:360,height:220}});
-  return sources.filter(s=>!/Screenshot/i.test(s.name)&&s.thumbnail&&!s.thumbnail.isEmpty()).map(s=>{
+  return sources.filter(s=>s.name&&!isOwnWindowTitle(s.name)&&s.thumbnail&&!s.thumbnail.isEmpty()).map(s=>{
     const size=s.thumbnail.getSize();
     return {id:s.id,name:s.name,width:size.width,height:size.height,dataUrl:'data:image/png;base64,'+s.thumbnail.toPNG().toString('base64')};
   });
 }
-async function commitWindowShot(id,copy=true,save=true){
-  const sources=await desktopCapturer.getSources({types:['window'],thumbnailSize:{width:1920,height:1080}});
+async function windowShotImage(id){
+  // 4K bounding box: a 1920 cap silently downscaled big windows. Aspect is
+  // preserved by desktopCapturer; the thumbnail's real size is reported.
+  const sources=await desktopCapturer.getSources({types:['window'],thumbnailSize:{width:3840,height:2160}});
   const source=sources.find(s=>s.id===id);
   if(!source||!source.thumbnail||source.thumbnail.isEmpty())throw Error('That window is no longer available.');
-  const png=source.thumbnail.toPNG(),size=source.thumbnail.getSize();
-  return finishScreenshotPng(png,size.width,size.height,copy,save);
+  const size=source.thumbnail.getSize();
+  return {png:source.thumbnail.toPNG(),width:size.width,height:size.height};
+}
+async function commitWindowShot(id,copy=true,save=true,opts={}){
+  const shot=await windowShotImage(id);
+  return finishScreenshotPng(shot.png,shot.width,shot.height,copy,save,opts);
+}
+// One-tap full-screen from the side panel. Region/Window open the selector;
+// Full captures immediately (honoring delay/format/copy settings) unless the
+// include-cursor toggle is on — the cursor is drawn in by the selector, so
+// that case opens it in Full mode instead of silently dropping the cursor.
+// Never starts or depends on the replay buffer (standby-safe).
+let quickShotBusy=false;
+async function quickScreenshot(mode){
+  const m=validShotMode(mode,'region');
+  if(m!=='full'||settings.shotCursor){await openScreenshot(m);return {opened:true,mode:m}}
+  if(quickShotBusy||screenshotBusy||(screenshotWin&&!screenshotWin.isDestroyed()))return {opened:false,blocked:true,mode:m};
+  quickShotBusy=true;
+  try{
+    hideSideForShot();
+    const delay=[0,3,5,10].includes(+settings.shotDelay)?+settings.shotDelay:0;
+    if(delay>0)notice(`Screenshot in ${delay}s`,'Panel hidden — set up your shot.',false);
+    await new Promise(r=>setTimeout(r,delay>0?delay*1000:(sideRestoreAfterShot?120:0)));
+    const frame=await withTimeout(captureScreenshotFrame(),15000,'Screen capture timed out. Please try again.');
+    return await finishScreenshotPng(frame.image.toPNG(),frame.width,frame.height,settings.shotCopy!==false,true,{});
+  }finally{quickShotBusy=false;restoreSideAfterShot()}
+}
+// Phase 8 share flow for stills: a screenshot already under the Discord free
+// target is handed over as-is; a bigger one gets a resized/compressed JPG
+// copy in the library (original untouched) verified under the target.
+async function shareDiscordStill(clip){
+  if(fitsDiscordFree(clip.size))return {...clip,shareLabel:discordReadyLabel(clip.size)};
+  const image=nativeImage.createFromPath(clip.path);
+  if(!image||image.isEmpty())throw Error('That screenshot could not be read for sharing.');
+  const size=image.getSize();
+  const plan=planShotShare({width:size.width,height:size.height,bytes:clip.size,targetBytes:DISCORD_TARGET_BYTES});
+  for(const step of plan.steps){
+    const scaled=step.scale<1?image.resize({width:step.width,height:step.height,quality:'best'}):image;
+    const jpg=scaled.toJPEG(step.quality);
+    if(jpg&&jpg.length&&fitsDiscordFree(jpg.length)){
+      const out=unique(path.join(outputDir(),path.parse(clip.name).name+'_discord.jpg'));
+      await fs.promises.writeFile(out,jpg);
+      const item=catalog({id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,path:out,name:path.basename(out),size:jpg.length,created:Date.now(),duration:0,kind:'still',markers:[],label:clip.label||''});
+      notice('Discord-ready screenshot ready',discordReadyLabel(jpg.length),false);
+      return {...item,shareLabel:discordReadyLabel(jpg.length)};
+    }
+  }
+  throw Error('That screenshot could not be shrunk under the Discord free limit. The original is untouched.');
 }
 let ocrWorkerPromise=null,ocrQueue=Promise.resolve();
 // OCR is session-scoped: the WASM worker can hold tens of MB, so tear it down as soon
@@ -380,7 +517,7 @@ function keys(){globalShortcut.unregisterAll();const paused=gameModeActive();
     try{statuses[name]=globalShortcut.register(key,handler)?'Active':'Reserved by Windows or another app'}catch(e){statuses[name]=error(e)}
   }
   hotkeyStatuses=statuses;update()}
-function requestCaptureToggle(){const want=!captureDesired;captureDesired=want;try{dispatchCapture({action:want?'start':'stop'})}catch(e){notice('Capture control failed',error(e))}}
+function requestCaptureToggle(){const want=!captureDesired;captureDesired=want;try{if(want&&(!captureWin||captureWin.isDestroyed()))makeCaptureWindow();dispatchCapture({action:want?'start':'stop'})}catch(e){notice('Capture control failed',error(e))}}
 function cycleDuration(){const index=DURATIONS.indexOf(settings.duration);settings.duration=DURATIONS[(index+1)%DURATIONS.length];write(settingsFile(),settings);update();notice('Replay length changed',fmt(settings.duration),false)}
 // Bookmarks are stored as absolute timestamps while the rolling buffer runs. When a clip is
 // saved they are converted to seconds inside that clip, so a marker always lands on the moment
@@ -398,7 +535,7 @@ function addClipMarker(id,seconds){
 }
 let rebuildTray=()=>{};
 function makeTray(){tray=new Tray(icon());tray.setToolTip('Wicked Clips — Standalone instant replays');rebuildTray=()=>tray.setContextMenu(Menu.buildFromTemplate([
-  {label:recording?'● Replay buffer ON':'○ Replay buffer OFF',enabled:false},{label:gameModeActive()?'🎮 Game Mode ON — click to resume':'🎮 Game Mode — pause for gaming',click:toggleGameMode},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Take Screenshot',click:()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)))}},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop Replay Buffer':'Start Replay Buffer',click:()=>{requestCaptureToggle()}},
+  {label:recording?'● Recording — replay buffer ON':'○ Standby — not recording',enabled:false},{label:gameModeActive()?'🎮 Game Mode ON — click to resume':'🎮 Game Mode — pause for gaming',click:toggleGameMode},{label:'Open Wicked Clips',click:()=>openWindow()},{label:'Open Side Panel',click:toggleSide},{label:'Take Screenshot',click:()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)))}},{label:'Save Replay',click:()=>saveReplay().catch(e=>notice('Clip failed',error(e)))},{label:recording?'Stop — go to standby':'Start recording',click:()=>{requestCaptureToggle()}},
   {type:'separator'},{label:'Open Clip Folder',click:()=>shell.openPath(outputDir())},{label:'Quit',click:()=>{shouldQuit=true;app.quit()}}
   ]));rebuildTray();tray.on('click',toggleSide);tray.on('double-click',()=>openWindow())}
 async function sources(){const raw=await desktopCapturer.getSources({types:['screen','window'],thumbnailSize:{width:0,height:0}});return raw.filter(s=>s.id.startsWith('screen:')||!(/wicked clips/i.test(s.name))).map(s=>({id:s.id,name:s.name,kind:s.id.startsWith('screen:')?'desktop':'game'}))}
@@ -468,15 +605,46 @@ async function sweepOrphanBufferDirs(){
 // by this process (windowsHide, registered in activeChildren, killed on
 // stop/quit) — nothing for the user to install or launch separately.
 function stopAudioSilence(ctx){if(ctx.audioSilenceTimer){clearInterval(ctx.audioSilenceTimer);ctx.audioSilenceTimer=null}}
+// FFmpeg's fd-3 audio pipe died (write EPIPE). This used to be the uncaught-
+// exception dialog: try/catch cannot see the async stream error. Now the pipe
+// is marked dead once, silence stops, the helper is killed so it cannot pile
+// audio into a corpse, and — only if this engine is still the live one and
+// not already stopping — the existing bounded restart recovery rebuilds the
+// buffer (respawning the helper alone cannot revive a dead FFmpeg pipe).
+// The delay lets a dying FFmpeg's own close handler win first: if the encoder
+// is gone, engine/alive have already flipped and this does nothing.
+function onAudioPipeDead(ctx,e){
+  if(ctx.audioPipeDead)return;ctx.audioPipeDead=true;
+  lastAudioError='Audio pipe closed: '+error(e);
+  lastCrashReason='audio pipe: '+error(e);
+  stopAudioSilence(ctx);
+  if(ctx.audioChild&&!ctx.audioChild.killed)try{ctx.audioChild.kill()}catch{}
+  if(ctx.stopping||shouldQuit||engine!==ctx||!ctx.alive)return;
+  audioActive=false;update();
+  setTimeout(()=>{
+    if(ctx.stopping||shouldQuit||engine!==ctx||!ctx.alive)return;
+    if(!shouldAutoRestart({shouldQuit,gameMode:gameModeActive(),captureDesired,wasRecording:recording||captureDesired})){
+      notice('Game sound stopped','The audio pipe closed, so this replay continues without game sound. Restart replay to restore it.',false);update();return;
+    }
+    if(allowRestart()){
+      notice('Audio pipe closed','Rebuilding the replay buffer so game sound comes back…',false);
+      setTimeout(()=>{if(!ctx.stopping&&!shouldQuit&&engine===ctx&&ctx.alive&&captureDesired){try{dispatchCapture({action:'restart'})}catch(err){notice('Capture restart failed',error(err))}}},lastRestartDelayMs).unref?.();
+    }else{
+      stopToStandby('The audio pipe kept closing.');
+      try{dispatchCapture({action:'stop'})}catch{}
+    }
+    update();
+  },750).unref?.();
+}
 function startAudioSilence(ctx){
   // Keep FFmpeg's audio pipe fed with silence while the helper recovers, so
   // a device unplug can never stall segment muxing or desync the buffer.
-  if(ctx.audioSilenceTimer)return;
+  if(ctx.audioSilenceTimer||ctx.audioPipeDead)return;
   const silence=Buffer.alloc(48000*8/10); // 100 ms of 48 kHz stereo float32
   ctx.audioSilenceTimer=setInterval(()=>{
-    if(ctx.stopping||!ctx.alive||engine!==ctx){stopAudioSilence(ctx);return}
+    if(ctx.stopping||!ctx.alive||engine!==ctx||ctx.audioPipeDead){stopAudioSilence(ctx);return}
     const input=ctx.child.stdio[3];
-    if(input?.writable&&input.writableLength<1048576){try{input.write(silence)}catch{}}
+    if(input?.writable&&input.writableLength<1048576)safeWrite(input,silence,{onError:ctx.audioPipeError});
   },100);
   ctx.audioSilenceTimer.unref?.();
 }
@@ -485,31 +653,34 @@ function spawnAudioHelper(ctx,deviceId){
   const helper=registerChild(spawn(audioPath(),['capture',deviceId],{stdio:['ignore','pipe','pipe'],windowsHide:true}));
   ctx.audioChild=helper;let audioErrors='',settled=false,sawData=false;
   helper.stdout.on('data',chunk=>{
+    if(!ctx.alive||ctx.stopping||ctx.audioPipeDead||!ctx.child.stdio[3]?.writable)return;
     if(!sawData){sawData=true;stopAudioSilence(ctx);if(engine===ctx){audioActive=true;update()}}
-    if(!ctx.alive||ctx.stopping||!ctx.child.stdio[3]?.writable)return;
     const input=ctx.child.stdio[3];
     // Backpressure: pause the helper instead of silently dropping audio.
     if(input.writableLength>1048576){helper.stdout.pause();input.once('drain',()=>{try{helper.stdout.resume()}catch{}});return}
-    try{input.write(chunk)}catch{}
+    safeWrite(input,chunk,{onError:ctx.audioPipeError});
   });
   helper.stderr.on('data',b=>{audioErrors=(audioErrors+b.toString()).slice(-1200)});
   const gone=reason=>{
     if(settled)return;settled=true;
-    if(ctx.stopping||shouldQuit||engine!==ctx||!ctx.alive)return;
+    if(ctx.stopping||shouldQuit||engine!==ctx||!ctx.alive||ctx.audioPipeDead)return;
     lastAudioError=reason;audioActive=false;update();
     const plan=planAudioRecovery(ctx.audioRecoveries);
     startAudioSilence(ctx);
-    if(plan.action==='respawn-default'){
+    if(plan.action==='respawn-default'&&allowRestart()){
       ctx.audioRecoveries=plan.attempt;audioRecoveriesTotal++;
       backend='wasapi-device-recovering';
       notice('Audio device changed',`${reason} Switching game sound to the Windows default output — recording continues.`,false);
-      setTimeout(()=>{if(!ctx.stopping&&!shouldQuit&&engine===ctx&&ctx.alive)spawnAudioHelper(ctx,'default')},plan.delayMs).unref?.();
+      setTimeout(()=>{if(!ctx.stopping&&!shouldQuit&&engine===ctx&&ctx.alive&&!ctx.audioPipeDead)spawnAudioHelper(ctx,'default')},Math.max(plan.delayMs,lastRestartDelayMs)).unref?.();
     }else{
       backend='wasapi-device-silent';
       notice('Game sound stopped',`${reason} Video keeps recording; check the output device in Settings, then restart replay.`);
     }
     update();
   };
+  // Helper pipe errors route into the same bounded recovery as a helper exit.
+  guardStream(helper.stdout,e=>gone('Audio helper stream closed: '+error(e)));
+  guardStream(helper.stderr);
   helper.on('error',e=>gone('Audio helper could not start: '+error(e)));
   helper.on('close',code=>{if(code!==0)gone((audioErrors.trim().split(/\r?\n/).pop()||`Audio helper exited with code ${code}.`).slice(0,200))});
   return helper;
@@ -530,7 +701,7 @@ async function recordStart(container='webm'){
   if(useNative)args.push('-b:a',nativeAudioBitrate(settings.lowResource));
   args.push('-f','segment','-segment_time','2','-reset_timestamps','1','-segment_format','matroska',path.join(dir,'seg_%09d.mkv'));
   const child=registerChild(spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true}));
-  const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,audioRecoveries:0,audioSilenceTimer:null,audioDeviceUsed:useNative?(settings.audioDeviceId||'default'):'',bytesDropped:0,overloaded:false,container};engine=ctx;lastAudioDevice=ctx.audioDeviceUsed;
+  const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,audioRecoveries:0,audioSilenceTimer:null,audioDeviceUsed:useNative?(settings.audioDeviceId||'default'):'',bytesDropped:0,overloaded:false,container,audioPipeDead:false,audioPipeError:null,stdinPipeDead:false,stdinPipeError:null};engine=ctx;ctx.audioPipeError=e=>onAudioPipeDead(ctx,e);ctx.stdinPipeError=e=>{if(!ctx.stopping)console.warn('Chunk write failed:',error(e))};lastAudioDevice=ctx.audioDeviceUsed;
   child.stderr.on('data',b=>{ctx.stderr=(ctx.stderr+b.toString()).slice(-3000)});
   // A stopped/reconfigured engine can close after its replacement is already live.
   // Only the current engine may clear the global recording flags, otherwise the
@@ -539,37 +710,39 @@ async function recordStart(container='webm'){
   child.on('close',code=>{ctx.alive=false;if(engine===ctx){recording=false;audioActive=false;engine=null}stopAudioSilence(ctx);if(ctx.audioChild&&!ctx.audioChild.killed)ctx.audioChild.kill();cleanupSessionDir(ctx.dir);
     if(!ctx.stopping&&code!==0&&!shouldQuit){
       const why=(ctx.stderr.trim().split(/\r?\n/).pop()||`FFmpeg returned ${code}.`).slice(0,160);
-      notice('Encoder restarting',why+' Rebuilding the replay buffer…',false);lastCrashReason=why;
-      if(allowRestart())setTimeout(()=>{try{if(!shouldAutoRestart({shouldQuit,gameMode:gameModeActive(),captureDesired,wasRecording:true})){update();return}dispatchCapture({action:'restart'});update()}catch(e){notice('Encoder restart failed',error(e))}},700);
-      else notice('Capture is unstable','Auto-restart stopped after 3 attempts in 5 minutes. Restart Wicked Clips manually.');
+      lastCrashReason=why;
+      if(allowRestart()){notice('Encoder restarting',why+' Rebuilding the replay buffer…',false);setTimeout(()=>{try{if(!shouldAutoRestart({shouldQuit,gameMode:gameModeActive(),captureDesired,wasRecording:true})){update();return}dispatchCapture({action:'restart'});update()}catch(e){notice('Encoder restart failed',error(e))}},lastRestartDelayMs)}
+      else stopToStandby(why);
     }
     update()});
-  child.stdin.on('error',e=>{if(!ctx.stopping)console.warn('Wicked capture stdin:',error(e))});
+  guardStream(child.stdin,e=>{ctx.stdinPipeDead=true;lastCrashReason='capture stdin pipe: '+error(e);if(!ctx.stopping)console.warn('Wicked capture stdin:',error(e))});
+  if(useNative)guardStream(child.stdio[3],ctx.audioPipeError);
   if(useNative)spawnAudioHelper(ctx,settings.audioDeviceId||'default');
   update();return {started:true,source:liveSource};
 }
-function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive)return;if(!data)return;
+function recordChunk(data){const ctx=engine;if(!ctx||ctx.stopping||!ctx.alive||ctx.stdinPipeDead)return;if(!data)return;
   // Zero-copy view: the IPC ArrayBuffer is written straight to FFmpeg without an extra alloc/copy.
   const buf=ArrayBuffer.isView(data)?Buffer.from(data.buffer,data.byteOffset,data.byteLength):data instanceof ArrayBuffer?Buffer.from(data):Buffer.from(data);
   if(!buf.length)return;
   if(ctx.child.stdin.writableLength>16*1048576){
     if(!ctx.overloaded){
       ctx.overloaded=true;ctx.stopping=true;
-      notice('Capture overloaded','The encoder is falling behind. Rebuilding the replay buffer — lower the resolution or quality if it keeps happening.');
-      try{dispatchCapture({action:'restart'})}catch(e){notice('Capture restart failed',error(e))}
+      if(allowRestart()){
+        notice('Capture overloaded','The encoder is falling behind. Rebuilding the replay buffer — lower the resolution or quality if it keeps happening.');
+        setTimeout(()=>{if(captureDesired){try{dispatchCapture({action:'restart'})}catch(e){notice('Capture restart failed',error(e))}}},lastRestartDelayMs).unref?.();
+      }else stopToStandby('The encoder kept falling behind.');
     }
-    try{ctx.child.stdin.end()}catch{}
+    safeEnd(ctx.child.stdin);
     // The worker restart normally stops this encoder via recordStop; if the
     // worker is dead too, do not leak a hung FFmpeg holding the session dir.
     setTimeout(()=>{if(ctx.alive)stopChild(ctx.child,{graceMs:1000}).then(r=>{if(r.forced)notice('Capture engine stopped','The overloaded encoder did not exit and was force-stopped.')}).catch(()=>{})},6000).unref?.();
     return;
   }
-  try{ctx.child.stdin.write(buf)}catch(e){console.warn('Chunk write failed:',error(e))}}
+  safeWrite(ctx.child.stdin,buf,{onError:ctx.stdinPipeError})}
 function recordReady(meta={}){if(!engine)throw Error('Recorder did not start');recording=true;
-  // The worker's autoStart begins without going through a main-process command. Adopt that
-  // intent here so a later toggle/Game Mode acts on the real state. A start that finishes
-  // while Game Mode is active must not overwrite the stop already queued for it.
-  if(!gameModeActive())captureDesired=true;
+  // Intent (captureDesired) is owned by main: set only by Start/toggle, the
+  // start-on-open opt-in, or Game Mode resume. A start finishing after a
+  // manual stop must never flip it back on and resurrect capture later.
   liveSource=settings.captureSourceName||(settings.captureMode==='desktop'?'Full Desktop':'Game Window');audioActive=!!meta.audioActive;update();const actual=captureHealth.width&&captureHealth.height?`${captureHealth.width}×${captureHealth.height}`:settings.resolution;notice('Instant replay is live',`${settings.fps} FPS • ${actual} • up to 5m rolling buffer`,false);return true}
 async function recordStop(){const ctx=engine;if(!ctx)return true;ctx.stopping=true;stopAudioSilence(ctx);recording=false;audioActive=false;engine=null;update();
   // End stdin AND wait: returning immediately leaked a hung segment FFmpeg that
@@ -686,7 +859,7 @@ async function storageStats(){const dir=outputDir();const groups={'Saved clips':
       if(!e.isFile())continue;let size=0;try{size=(await fs.promises.stat(p)).size}catch{continue}
       files++;
       if(p.startsWith(trashDir()+path.sep))groups['Recently Deleted']+=size;
-      else if(/\.png$/i.test(e.name))groups['Screenshots']+=size;
+      else if(/\.(png|jpe?g)$/i.test(e.name))groups['Screenshots']+=size;
       else if(/\.(webm|mkv|mp4)$/i.test(e.name))groups[/\.mp4$/i.test(e.name)?'Discord exports':'Saved clips']+=size;
       else groups['Segments & other']+=size;
     }};
@@ -704,7 +877,10 @@ async function writeClipboardPng(png){
 // A short, bounded helper invocation only on explicit user action; no dependency added.
 async function copyClipImage(id){const c=safeClip(id);
   if(c.kind==='still'){
-    const copied=await writeClipboardPng(await fs.promises.readFile(c.path));
+    const raw=await fs.promises.readFile(c.path);
+    const png=/\.png$/i.test(c.path)?raw:nativeImage.createFromBuffer(raw).toPNG();
+    if(!png||!png.length)throw Error('That screenshot could not be read.');
+    const copied=await writeClipboardPng(png);
     if(!copied)throw Error('Clipboard access was unavailable.');
     return {ok:true};
   }
@@ -959,6 +1135,9 @@ function uploadToCatbox(filePath,name,size){
     }},res=>{
       let body='';res.setEncoding('utf8');
       res.on('data',d=>{body=(body+d).slice(-2000)});
+      // A reset response stream is the same async pipe error as EPIPE on
+      // write: route it to the upload rejection, never uncaught.
+      res.on('error',e=>fail(e));
       res.on('end',()=>{
         activeCloudUpload=null;
         const parsed=parseCatboxResponse(res.statusCode,body);
@@ -966,19 +1145,24 @@ function uploadToCatbox(filePath,name,size){
       });
     });
     activeCloudUpload=req;
+    let stream=null,failed=false;
+    const fail=e=>{if(failed)return;failed=true;activeCloudUpload=null;try{stream?.destroy()}catch{}reject(Error('Cloud upload failed: '+error(e)+'. Your clip is untouched.'))};
     req.setTimeout(30*60*1000,()=>req.destroy(Error('Upload timed out after 30 minutes. Your clip is untouched — check your connection and try again.')));
-    req.on('error',e=>{activeCloudUpload=null;reject(Error('Cloud upload failed: '+error(e)+'. Your clip is untouched.'))});
-    req.write(head);
-    const stream=fs.createReadStream(filePath);
+    // safeWrite guards the socket: a reset mid-upload reports through fail()
+    // exactly once instead of an uncaught write EPIPE dialog.
+    guardStream(req,fail);
+    safeWrite(req,head,{onError:fail});
+    stream=fs.createReadStream(filePath);
+    guardStream(stream,e=>{try{req.destroy(e)}catch{}fail(e)});
     let sent=0,lastPct=-1;
     stream.on('data',chunk=>{
+      if(failed)return;
       sent+=chunk.length;
       const pct=size?Math.min(99,Math.floor(sent/size*100)):0;
       if(pct!==lastPct){lastPct=pct;sendProgress(pct,`Uploading to cloud… ${pct}%`)}
-      if(!req.write(chunk)){stream.pause();req.once('drain',()=>stream.resume())}
+      if(!safeWrite(req,chunk,{onError:fail})&&!failed){stream.pause();req.once('drain',()=>{if(!failed)stream.resume()})}
     });
-    stream.on('error',e=>req.destroy(e));
-    stream.on('end',()=>req.end(tail));
+    stream.on('end',()=>{if(!failed)safeEnd(req,tail,{onError:fail})});
   });
 }
 async function runCloudUpload(id,format){
@@ -1049,7 +1233,7 @@ function startUpdates(){
 app.whenReady().then(()=>{
   if(process.platform!=='win32')console.warn('Wicked Clips is intended for Windows; video capture/audio loopback needs Windows validation.');
   if(!app.requestSingleInstanceLock()){app.quit();return}
-  app.on('second-instance',()=>openWindow());settings=normalizeSettings(DEFAULT_SETTINGS,read(settingsFile(),{}));captureDesired=!!(settings.autoStart&&!settings.gameMode);clips=sanitizeCatalog(read(catalogFile(),[]));loadTrash();
+  app.on('second-instance',()=>openWindow());settings=normalizeSettings(DEFAULT_SETTINGS,read(settingsFile(),{}));captureDesired=shouldStartCaptureOnOpen(settings);clips=sanitizeCatalog(read(catalogFile(),[]));loadTrash();
   setCaptureHandler();sweepOrphanBufferDirs().catch(()=>{});makeCaptureWindow();if(!process.argv.includes('--hidden'))makeWindow();
   session.defaultSession.setPermissionRequestHandler((contents,permission,callback)=>{
     // Only the bundled local capture view gets display / microphone permission.
@@ -1058,7 +1242,7 @@ app.whenReady().then(()=>{
   });
   makeTray();keys();setInterval(prune,3000).unref();setInterval(()=>{enforceRetention().catch(()=>{})},5*60*1000).unref();setImmediate(()=>{enforceRetention().catch(()=>{})});setInterval(()=>{const anyVisible=[win,side].some(w=>w&&!w.isDestroyed()&&w.isVisible());if(anyVisible)send('health',captureHealth)},2000).unref();app.on('activate',()=>openWindow());startUpdates();
 }).catch(e=>{dialog.showErrorBox('Wicked Clips',error(e));app.quit()});
-app.on('before-quit',()=>{shouldQuit=true;releaseOcrWorker().catch(()=>{});if(engine){try{engine.child.stdio[3]?.end()}catch{};try{engine.child.stdin.end()}catch{}}for(const cmd of activeChildren){try{cmd.kill()}catch{}}setTimeout(()=>{for(const cmd of activeChildren){try{cmd.kill('SIGKILL')}catch{}}},2500).unref?.()});app.on('will-quit',()=>globalShortcut.unregisterAll());
+app.on('before-quit',()=>{shouldQuit=true;releaseOcrWorker().catch(()=>{});if(engine){safeEnd(engine.child.stdio[3]);safeEnd(engine.child.stdin)}for(const cmd of activeChildren){try{cmd.kill()}catch{}}setTimeout(()=>{for(const cmd of activeChildren){try{cmd.kill('SIGKILL')}catch{}}},2500).unref?.()});app.on('will-quit',()=>globalShortcut.unregisterAll());
 // Hiding to tray closes the last window but must not quit the app. Tray Quit sets
 // shouldQuit first, so an explicit quit still proceeds normally.
 app.on('window-all-closed',e=>{if(!shouldQuit)e.preventDefault()});
@@ -1079,7 +1263,7 @@ function diagnostics(){const m=metrics();return {
   app:'Wicked Clips '+app.getVersion(),electron:process.versions.electron,chrome:process.versions.chrome,node:process.versions.node,
   os:`${os.type()} ${os.release()} (${os.arch()})`,ffmpeg:ffmpegVersion(),encoder:exportEncoder,
   audioBackend:backend,nativeAudio:nativeAudioAvailable(),audioHelper:{bundled:true,present:nativeAudioAvailable(),path:audioPath(),lastDevice:lastAudioDevice,lastError:lastAudioError,recoveries:audioRecoveriesTotal},captureHealth,restartCount,lastCrashReason,lastSaveError,
-  captureDesired,recording,gameMode:!!settings.gameMode,
+  captureDesired,recording,standby:!recording&&!captureDesired,startCaptureOnOpen:settings.startCaptureOnOpen===true,suppressedNotices:noticeThrottle.suppressed,lastSuppressedNotice:noticeThrottle.lastSuppressed,restartBudget:{used:restartBudget.used(),max:restartBudget.max,windowMs:restartBudget.windowMs},gameMode:!!settings.gameMode,
   userData:pathBase(),output:outputDir(),clips:clips.length,memoryMB:m.memoryMB,diskFreeMB:m.diskFreeMB,maxClips:Number(settings.maxClips)||0,storageCapGB:Number(settings.storageCapGB)||0,lowResource:!!settings.lowResource,
   packaged:app.isPackaged,update:updater?updater.status():null,autoUpdateCheck:settings.autoUpdateCheck!==false,hotkeys:hotkeyStatuses,bookmarks:bookmarks.length,orphanSweepRemoved:[...orphanSweepRemoved],activeChildren:activeChildren.size
 }}
@@ -1108,7 +1292,7 @@ ipcMain.on('capture-ready',ev=>{
 });
 ipcMain.handle('cloud-upload',(_e,id,format)=>runCloudUpload(id,format==='discord'?'discord':'original'));
 ipcMain.handle('cloud-cancel',()=>{if(!activeCloudUpload)return false;activeCloudUpload.destroy(Error('Upload cancelled. Your clip is untouched.'));return true});
-ipcMain.handle('share-discord',async(_e,id,caption)=>{const clip=safeClip(id);const cap=sanitizeClipLabel(caption);if(!cap&&clip.kind==='discord'&&fitsDiscordFree(clip.size))return {...clip,shareLabel:discordReadyLabel(clip.size)};shareQualityPass=true;let out;try{out=await runExport(clip,DISCORD_TARGET_MB,null,{format:'mp4',caption:cap})}finally{shareQualityPass=false}if(!fitsDiscordFree(out.size))throw Error('Discord-ready file came out '+human(out.size)+', over the safe limit. It was not handed to you as Discord-ready — trim the clip and try again.');return {...out,shareLabel:discordReadyLabel(out.size)}});
+ipcMain.handle('share-discord',async(_e,id,caption)=>{const clip=safeClip(id);if(clip.kind==='still')return shareDiscordStill(clip);const cap=sanitizeClipLabel(caption);if(!cap&&clip.kind==='discord'&&fitsDiscordFree(clip.size))return {...clip,shareLabel:discordReadyLabel(clip.size)};shareQualityPass=true;let out;try{out=await runExport(clip,DISCORD_TARGET_MB,null,{format:'mp4',caption:cap})}finally{shareQualityPass=false}if(!fitsDiscordFree(out.size))throw Error('Discord-ready file came out '+human(out.size)+', over the safe limit. It was not handed to you as Discord-ready — trim the clip and try again.');return {...out,shareLabel:discordReadyLabel(out.size)}});
 ipcMain.handle('share-zip',async(_e,id)=>{const clip=safeClip(id);const data=await fs.promises.readFile(clip.path);const zipName=(sanitizeClipLabel(clip.label)||path.parse(clip.name).name)+'.zip';const zip=zipStored(clip.name,data);const parts=splitParts(zip,DISCORD_TARGET_BYTES);const dir=path.join(outputDir(),'Share');await fs.promises.mkdir(dir,{recursive:true});const files=[];for(let i=0;i<parts.length;i++){const name=partName(zipName,i,parts.length);const dest=unique(path.join(dir,name));await fs.promises.writeFile(dest,parts[i]);files.push({name:path.basename(dest),path:dest,size:parts[i].length})}let note='';if(parts.length>1){note=path.join(dir,zipName+'-HOW-TO-REJOIN.txt');await fs.promises.writeFile(note,rejoinNote(zipName,parts.length),'utf8')}notice('Full-quality ZIP ready',parts.length>1?files.length+' parts, each fits Discord free. Send every part.':'One ZIP file, exact original.');return {parts:files,note,totalBytes:zip.length,originalBytes:data.length}});
 ipcMain.handle('set-clip-label',(_e,id,label,tags)=>{const c=safeClip(id);c.label=sanitizeClipLabel(label);c.tags=sanitizeClipTags(tags);write(catalogFile(),clips);send('library',listClips());return {id:c.id,label:c.label,tags:c.tags}});
 ipcMain.handle('copy-clip-file',(_e,id)=>{const c=safeClip(id);try{clipboard.writeBuffer('FileNameW',Buffer.from(c.path+'\0','ucs2'));return {mode:'file',name:c.name,size:c.size}}catch{clipboard.writeText(c.path);return {mode:'path',name:c.name,size:c.size}}});
@@ -1181,9 +1365,11 @@ ipcMain.handle('window',(_e,action)=>{
 });
 // Screenshot surface: every message is bound to the one live selector window.
 ipcMain.handle('screenshot',()=>{openScreenshot().catch(e=>notice('Screenshot failed',error(e)));return true});
+ipcMain.handle('screenshot-mode',(_e,mode)=>{openScreenshot(mode).catch(e=>notice('Screenshot failed',error(e)));return true});
+ipcMain.handle('screenshot-quick',async(_e,mode)=>{try{return await quickScreenshot(mode)}catch(e){notice('Screenshot failed',error(e));throw e}});
 ipcMain.handle('screenshot-frame',ev=>{
   if(!screenshotSource(ev)||!screenshotFrame)throw Error('Screenshot frame is no longer available.');
-  return {dataUrl:screenshotFrame.dataUrl,width:screenshotFrame.width,height:screenshotFrame.height};
+  return {dataUrl:screenshotFrame.dataUrl,width:screenshotFrame.width,height:screenshotFrame.height,mode:screenshotInitialMode,cursor:screenshotFrame.cursor||null};
 });
 ipcMain.on('screenshot-ready',ev=>{
   if(!screenshotSource(ev)||!screenshotWin)return;
@@ -1205,13 +1391,27 @@ ipcMain.handle('screenshot-recapture',async ev=>{
     const frame=await withTimeout(captureScreenshotFrame(),15000,'Screen capture timed out. The selector was closed.');
     if(screenshotWin!==current)throw Error('Screenshot selector was closed.');
     screenshotFrame=frame;
-    return {dataUrl:frame.dataUrl,width:frame.width,height:frame.height};
+    return {dataUrl:frame.dataUrl,width:frame.width,height:frame.height,cursor:frame.cursor||null};
   }finally{
     screenshotSuspended=false;
     if(screenshotWin===current&&!current.isDestroyed()){current.show();current.focus();current.setAlwaysOnTop(true,'screen-saver')}
   }
 });
 ipcMain.handle('screenshot-windows',ev=>{if(!screenshotSource(ev))throw Error('Screenshot selector is no longer active.');return withTimeout(screenshotWindowSources(),15000,'Window list timed out.')});
+// Timer countdown hides the selector so the desktop can actually be set up;
+// the blur-close guard is suspended while hidden, same as recapture.
+ipcMain.handle('screenshot-set-visible',async(ev,visible)=>{
+  const current=screenshotWin;
+  if(!screenshotSource(ev)||!current)throw Error('Screenshot selector is no longer active.');
+  if(visible){screenshotSuspended=false;current.show();current.focus();current.setAlwaysOnTop(true,'screen-saver')}
+  else{screenshotSuspended=true;current.hide();await new Promise(r=>setTimeout(r,120))}
+  return true;
+});
+// Full-resolution window image for OCR (picker thumbnails are too small to read).
+ipcMain.handle('screenshot-window-image',async(ev,id)=>guardedShot(ev,async()=>{
+  const shot=await withTimeout(windowShotImage(id),15000,'Window capture timed out.');
+  return {dataUrl:'data:image/png;base64,'+shot.png.toString('base64'),width:shot.width,height:shot.height};
+},20000));
 async function guardedShot(ev,fn,ms=30000){
   if(!screenshotSource(ev))throw Error('Screenshot selector is no longer active.');
   screenshotCommitting=true;
@@ -1223,8 +1423,8 @@ async function guardedShot(ev,fn,ms=30000){
     },ms)})]);
   }finally{clearTimeout(timer);screenshotCommitting=false}
 }
-ipcMain.handle('screenshot-commit',async(ev,rect,renderedPng,copy,save)=>guardedShot(ev,()=>commitScreenshot(rect,renderedPng,copy!==false,save!==false),20000));
-ipcMain.handle('screenshot-commit-window',async(ev,id,copy,save)=>guardedShot(ev,()=>commitWindowShot(id,copy!==false,save!==false),20000));
+ipcMain.handle('screenshot-commit',async(ev,rect,renderedPng,copy,save,opts)=>guardedShot(ev,()=>commitScreenshot(rect,renderedPng,copy!==false,save!==false,opts&&typeof opts==='object'?opts:{}),20000));
+ipcMain.handle('screenshot-commit-window',async(ev,id,copy,save,opts)=>guardedShot(ev,()=>commitWindowShot(id,copy!==false,save!==false,opts&&typeof opts==='object'?opts:{}),20000));
 ipcMain.handle('screenshot-ocr',async(ev,file)=>guardedShot(ev,()=>ocrImage(file),30000));
 ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackaged?'unconfigured':'dev',currentVersion:app.getVersion()});
 ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev',currentVersion:app.getVersion()});

@@ -22,7 +22,7 @@ try {
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
-  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js', 'lib/share.js', 'lib/zip.js'];
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js', 'lib/share.js', 'lib/zip.js', 'lib/pipe-guard.js', 'lib/screenshot.js'];
 
 console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
 console.log('Files in ASAR     :', files.length || 'SKIP');
@@ -265,7 +265,7 @@ const gameMode = /gameMode:false/.test(utilsSrc)
   && /gameModeResumeCapture=captureDesired/.test(mainSrc)
   && /if\(captureDesired\)requestCaptureStop\(\)/.test(mainSrc)
   && /function requestCaptureToggle\(\)\{const want=!captureDesired/.test(mainSrc)
-  && /if\(!gameModeActive\(\)\)captureDesired=true/.test(mainSrc)
+  && !/function recordReady[\s\S]{0,400}captureDesired=true/.test(mainSrc)
   && /quiet=!!recording\|\|gameModeActive\(\)/.test(mainSrc)
   && /Paused in Game Mode/.test(mainSrc)
   && /action==='stop'/.test(captureSrc)
@@ -405,7 +405,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','app/lib/share.js','app/lib/zip.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','app/lib/share.js','app/lib/zip.js','app/lib/pipe-guard.js','app/lib/screenshot.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -413,7 +413,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const u = require('../app/lib/clip-utils');
   const seg = require('../app/lib/segments');
   check('lowResource defaults OFF', u.DEFAULT_SETTINGS.lowResource === false);
-  check('autoStart default preserved', u.DEFAULT_SETTINGS.autoStart === true);
+  check('start-on-open default OFF (standby)', u.DEFAULT_SETTINGS.startCaptureOnOpen === false && !('autoStart' in u.DEFAULT_SETTINGS));
   eq('normalize corrupt current', u.normalizeSettings(null, 'junk').duration, 60);
   eq('normalize drops unknown keys', 'evil' in u.normalizeSettings({ evil: 1 }, {}), false);
   eq('maxClips null keeps cap (not unlimited)', u.normalizeSettings(u.DEFAULT_SETTINGS, { maxClips: null }).maxClips, 50);
@@ -523,6 +523,87 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('top-bar update pill next to status pill', /id="updatePill"[\s\S]{0,200}id="headerStatus"/.test(indexSrc) && /\$\('updatePill'\)\.onclick=updateAction/.test(rendererSrc));
   check('update pill state labels', /UP TO DATE/.test(rendererSrc) && /RESTART TO INSTALL/.test(rendererSrc) && /CLICK TO GET IT/.test(rendererSrc));
 
+
+
+
+  // Phase 9: side-panel screenshots + screenshot tool upgrade. Pure math is
+  // executed; wiring guards pin the panel/selector/share surfaces. Screenshots
+  // must work in capture standby and never start the replay buffer.
+  const shot = require('../app/lib/screenshot');
+  check('shot defaults png/no-cursor/delay-off', u.DEFAULT_SETTINGS.shotFormat === 'png' && u.DEFAULT_SETTINGS.shotCursor === false && u.DEFAULT_SETTINGS.shotDelay === 0 && u.DEFAULT_SETTINGS.shotJpgQuality === 90 && u.DEFAULT_SETTINGS.shotLabel === '');
+  eq('shot format validated', u.normalizeSettings(u.DEFAULT_SETTINGS, { shotFormat: 'gif' }).shotFormat, 'png');
+  eq('shot format jpg accepted', u.normalizeSettings(u.DEFAULT_SETTINGS, { shotFormat: 'jpg' }).shotFormat, 'jpg');
+  eq('shot quality clamped high', u.normalizeSettings(u.DEFAULT_SETTINGS, { shotJpgQuality: 999 }).shotJpgQuality, 100);
+  eq('shot quality clamped low', u.normalizeSettings(u.DEFAULT_SETTINGS, { shotJpgQuality: 1 }).shotJpgQuality, 40);
+  eq('shot cursor string rejected', u.normalizeSettings(u.DEFAULT_SETTINGS, { shotCursor: 'yes' }).shotCursor, false);
+  eq('shot cursor on accepted', u.normalizeSettings(u.DEFAULT_SETTINGS, { shotCursor: true }).shotCursor, true);
+  eq('shot corrupt carried values reset', (() => { const n = u.normalizeSettings({ shotFormat: 'bmp', shotCursor: 'x', shotMode: 'nope', shotDelay: 7 }, {}); return [n.shotFormat, n.shotCursor, n.shotMode, n.shotDelay]; })(), ['png', false, 'region', 0]);
+  eq('shot label sanitized in settings', u.normalizeSettings(u.DEFAULT_SETTINGS, { shotLabel: ' my: clutch/shot ' }).shotLabel, 'my clutchshot');
+  eq('clampRect inside', shot.clampRect({ x: 10, y: 20, width: 100, height: 50 }, 1920, 1080), { x: 10, y: 20, width: 100, height: 50 });
+  eq('clampRect off right edge shrinks', shot.clampRect({ x: 1900, y: 0, width: 200, height: 50 }, 1920, 1080), { x: 1900, y: 0, width: 20, height: 50 });
+  eq('clampRect negative origin', shot.clampRect({ x: -50, y: -20, width: 100, height: 60 }, 1920, 1080), { x: 0, y: 0, width: 50, height: 40 });
+  eq('clampRect junk is 1x1', shot.clampRect(null, 800, 600), { x: 0, y: 0, width: 1, height: 1 });
+  eq('display size 150% DPI', shot.displayCaptureSize({ width: 1920, height: 1080 }, 1.5), { width: 2880, height: 1620 });
+  eq('display size bad scale falls back', shot.displayCaptureSize({ width: 1280, height: 720 }, 0), { width: 1280, height: 720 });
+  // 4K frame shown in a 1920 CSS viewport: a quarter-screen drag is 960 source px.
+  eq('css box to source at 2x DPI', shot.cssBoxToSourceRect(
+    { left: 480, top: 270, width: 480, height: 270 },
+    { left: 0, top: 0, width: 1920, height: 1080 },
+    { width: 3840, height: 2160 }), { x: 960, y: 540, width: 960, height: 540 });
+  eq('css box clamped to frame', shot.cssBoxToSourceRect(
+    { left: 1900, top: 1000, width: 200, height: 200 },
+    { left: 0, top: 0, width: 1920, height: 1080 },
+    { width: 1920, height: 1080 }), { x: 1900, y: 1000, width: 20, height: 80 });
+  eq('cursor to source second monitor', shot.cursorToSource(
+    { x: 2560 + 100, y: 50 }, { x: 2560, y: 0, width: 1920, height: 1080 },
+    { width: 3840, height: 2160 }), { x: 200, y: 100, inside: true });
+  check('cursor outside flagged', shot.cursorToSource({ x: -5, y: 0 }, { x: 0, y: 0, width: 1920, height: 1080 }, { width: 1920, height: 1080 }).inside === false);
+  eq('shot format/quality/delay/mode helpers', [shot.shotFormat('jpg'), shot.shotFormat('gif'), shot.shotQuality(200), shot.shotQuality('x'), shot.shotDelay(5), shot.shotDelay(7), shot.shotMode('window'), shot.shotMode('nope')],
+    ['jpg', 'png', 100, 90, 5, 0, 'window', 'region']);
+  eq('shot label filename-safe', shot.sanitizeShotLabel('Insane clutch!'), 'Insane_clutch');
+  eq('shot label strips path chars', shot.sanitizeShotLabel('../evil:name'), 'evilname');
+  check('shot filename default shape', /^Wicked_Shot_\d{4}-\d{2}-\d{2}T.*_1920x1080\.png$/.test(shot.shotFileName({ width: 1920, height: 1080, date: new Date('2026-12-27T10:00:00Z') })));
+  check('shot filename with label jpg', /_clutch_.*_800x600\.jpg$/.test(shot.shotFileName({ label: 'clutch', width: 800, height: 600, format: 'jpg', date: new Date('2026-12-27T10:00:00Z') })));
+  check('share plan fits untouched', shot.planShotShare({ width: 1920, height: 1080, bytes: 2 * 1048576, targetBytes: share.DISCORD_TARGET_BYTES }).fits === true);
+  const sharePlan = shot.planShotShare({ width: 3840, height: 2160, bytes: 40 * 1048576, targetBytes: share.DISCORD_TARGET_BYTES });
+  check('share plan quality before scale', sharePlan.fits === false && sharePlan.steps[0].scale === 1 && sharePlan.steps[0].quality === 88
+    && sharePlan.steps.some(x => x.scale === 0.5 && x.width === 1920 && x.height === 1080));
+  check('share plan steps descend', sharePlan.steps.every((x, i) => i === 0 || x.width <= sharePlan.steps[i - 1].width));
+  eq('next step number', shot.nextStepNumber([{ tool: 'pen' }, { tool: 'step' }, { tool: 'step' }]), 3);
+  check('own windows filtered, user screenshot window kept',
+    shot.isOwnWindowTitle('Wicked Clips — Side Command Center') === true
+    && shot.isOwnWindowTitle('Wicked Clips — Screenshot') === true
+    && shot.isOwnWindowTitle('My Screenshot Notes') === false);
+  check('panel shots tab wired', /data-panel="shots"/.test(overlayHtml) && /id="pane-shots"/.test(overlayHtml)
+    && /id="shotFull"/.test(overlayHtml) && /id="shotRegion"/.test(overlayHtml) && /id="shotWindow"/.test(overlayHtml)
+    && /id="shotRecent"/.test(overlayHtml) && /screenshotQuick/.test(overlaySrc) && /renderShots/.test(overlaySrc));
+  check('panel hides before capture and restores', /function hideSideForShot\(\)/.test(mainSrc)
+    && /function restoreSideAfterShot\(\)/.test(mainSrc) && /side\.setContentProtection\(true\)/.test(mainSrc)
+    && /hideSideForShot\(\);\r?\n\s*const delay/.test(mainSrc));
+  // Standby contract: the screenshot entry points must not start, stop or
+  // otherwise depend on the replay buffer (no capture dispatch/intent).
+  const shotPath = mainSrc.slice(mainSrc.indexOf('async function quickScreenshot'), mainSrc.indexOf('// Phase 8 share flow for stills'))
+    + mainSrc.slice(mainSrc.indexOf('async function openScreenshot'), mainSrc.indexOf('function screenshotSource'));
+  check('screenshots never start capture (standby-safe)',
+    !/dispatchCapture|captureDesired|requestCapture|recordStart/.test(shotPath)
+    && /WORKS WITHOUT REPLAY RUNNING/.test(overlayHtml));
+  check('selector tools complete', ['toolArrow', 'toolBox', 'toolBlur', 'toolStep', 'toolText', 'widthSel', 'redoBtn', 'shotLabel']
+    .every(id => shotHtml.includes(`id="${id}"`)) && /function undo\(\)/.test(shotJs) && /function redo\(\)/.test(shotJs)
+    && /drawBlur/.test(shotJs) && /cursorInCrop/.test(shotJs));
+  check('timer hides selector during countdown', /screenshotSetVisible\(false\)/.test(shotJs)
+    && /ipcMain\.handle\('screenshot-set-visible'/.test(mainSrc));
+  check('ocr full-res window + reliable copy', /screenshotWindowImage/.test(shotJs)
+    && /ipcMain\.handle\('screenshot-window-image'/.test(mainSrc) && /Copied ✓/.test(shotJs)
+    && /\$\('ocrCopy'\)\.disabled/.test(shotJs));
+  check('format/label/cursor settings UI', /id="settingsShotFormat"/.test(indexSrc) && /id="settingsShotQuality"/.test(indexSrc)
+    && /id="settingsShotLabel"/.test(indexSrc) && /id="shotCursor"/.test(indexSrc)
+    && /shotFormat:\$\('settingsShotFormat'\)\.value/.test(rendererSrc) && /shotCursor:\$\('shotCursor'\)\.checked/.test(rendererSrc));
+  check('still share via discord flow', /async function shareDiscordStill/.test(mainSrc)
+    && /clip\.kind==='still'\)return shareDiscordStill\(clip\)/.test(mainSrc)
+    && /planShotShare/.test(mainSrc) && /fitsDiscordFree\(jpg\.length\)/.test(mainSrc));
+  check('jpg still clipboard re-encodes png', /nativeImage\.createFromBuffer\(raw\)\.toPNG\(\)/.test(mainSrc));
+  check('quick full + mode ipc wired', /ipcMain\.handle\('screenshot-quick'/.test(mainSrc)
+    && /ipcMain\.handle\('screenshot-mode'/.test(mainSrc) && /screenshotQuick:/.test(preloadSrc));
 
 
   // Phase 3: executed reliability tests (child shutdown, orphan sweep planning,
@@ -669,6 +750,130 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('audio recovery delay grows', ah.planAudioRecovery(2).delayMs > ah.planAudioRecovery(0).delayMs);
   eq('native bitrate low-resource', ah.nativeAudioBitrate(true), '96k');
   eq('native bitrate normal', ah.nativeAudioBitrate(false), '128k');
+
+  // Phase 9: EPIPE crash fix + standby-by-default + anti-spam. Executed
+  // against real Node streams: the bug was an ASYNC stream error with no
+  // listener, so these prove the error is swallowed and routed, not thrown.
+  const pg = require('../app/lib/pipe-guard');
+  const { PassThrough, Writable } = require('node:stream');
+  const epipe = () => { const e = new Error('write EPIPE'); e.code = 'EPIPE'; return e; };
+  check('pipe error classification', pg.isRecoverablePipeError(epipe())
+    && pg.isRecoverablePipeError(Object.assign(new Error('x'), { code: 'ERR_STREAM_DESTROYED' }))
+    && pg.isRecoverablePipeError(new Error('write after end'))
+    && !pg.isRecoverablePipeError(new Error('disk full'))
+    && pg.classifyFatal(epipe()) === 'recoverable-pipe' && pg.classifyFatal(new Error('boom')) === 'fatal');
+  {
+    const live = new PassThrough(); const got = []; live.on('data', d => got.push(d.toString()));
+    check('safeWrite live stream', pg.safeWrite(live, 'hello') === true);
+    await new Promise(r => setImmediate(r));
+    check('safeWrite delivered bytes', got.join('') === 'hello');
+    check('safeEnd live stream', pg.safeEnd(live) === true);
+    check('safeWrite after end refused', pg.safeWrite(live, 'late') === false);
+  }
+  {
+    const dead = new PassThrough(); dead.destroy();
+    let calls = 0; const onError = () => calls++;
+    check('safeWrite destroyed stream false', pg.safeWrite(dead, 'x', { onError }) === false && calls === 1);
+    check('dead pipe notifies once only', pg.safeWrite(dead, 'y', { onError }) === false && calls === 1);
+    check('safeEnd destroyed stream false', pg.safeEnd(dead) === false);
+    let fresh = 0;
+    for (let i = 0; i < 5; i++) pg.safeWrite(dead, 'z', { onError: () => fresh++ });
+    check('fresh callbacks per write do not re-notify', fresh === 0 && calls === 1);
+  }
+  {
+    // The exact crash: 'error' emitted on a pipe with (previously) no listener.
+    const pipe = new PassThrough(); let seen = null;
+    pg.guardStream(pipe, e => { seen = e; });
+    pg.guardStream(pipe, e => { seen = e; });
+    check('one error listener per stream', pipe.listenerCount('error') === 1);
+    pipe.emit('error', epipe()); // throws here if unguarded
+    check('async EPIPE swallowed + routed', seen && seen.code === 'EPIPE');
+    check('write after EPIPE refused', pg.safeWrite(pipe, 'x') === false);
+  }
+  {
+    const failing = new Writable({ write(_c, _e, cb) { cb(epipe()); } });
+    let seen = null;
+    pg.safeWrite(failing, 'chunk', { onError: e => { seen = e; } });
+    await new Promise(r => setTimeout(r, 20));
+    check('async write-callback EPIPE routed', seen && seen.code === 'EPIPE');
+  }
+  {
+    const slow = new Writable({ highWaterMark: 1, write(_c, _e, cb) { setTimeout(cb, 30); } });
+    let err = null;
+    const flowing = pg.safeWrite(slow, Buffer.alloc(64), { onError: e => { err = e; } });
+    check('backpressure returns false without error', flowing === false && err === null);
+    await new Promise(r => setTimeout(r, 60));
+  }
+  {
+    const mk = () => new PassThrough();
+    const child = { stdin: mk(), stdout: mk(), stderr: mk(), stdio: [null, null, null, mk()] };
+    child.stdio[0] = child.stdin; child.stdio[1] = child.stdout; child.stdio[2] = child.stderr;
+    let calls = 0; pg.guardChild(child, () => calls++);
+    for (const st of [child.stdin, child.stdout, child.stderr, child.stdio[3]]) st.emit('error', epipe());
+    check('guardChild covers stdin/stdout/stderr/fd3', calls === 4);
+    check('guardStream null-safe', pg.guardStream(null) === null && pg.safeWrite(null, 'x') === false && pg.safeEnd(undefined) === false);
+  }
+  check('all pipe writes guarded in main', /safeWrite\(input,chunk,\{onError:ctx\.audioPipeError\}\)/.test(mainSrc)
+    && /safeWrite\(input,silence,\{onError:ctx\.audioPipeError\}\)/.test(mainSrc)
+    && /safeWrite\(ctx\.child\.stdin,buf/.test(mainSrc)
+    && /safeWrite\(req,head/.test(mainSrc) && /safeWrite\(req,chunk/.test(mainSrc) && /safeEnd\(req,tail/.test(mainSrc)
+    && /guardChild\(child/.test(mainSrc) && /guardStream\(child\.stdio\[3\],ctx\.audioPipeError\)/.test(mainSrc)
+    && /guardStream\(helper\.stdout/.test(mainSrc) && /res\.on\('error'/.test(mainSrc)
+    && !/input\.write\(|stdin\.write\(|req\.write\(/.test(mainSrc));
+  check('fatal handler first + pipe classification', mainSrc.indexOf("process.on('uncaughtException'") < mainSrc.indexOf("require('electron')")
+    && /classifyFatal\(e\)==='recoverable-pipe'/.test(mainSrc) && /guardStream\(process\.stdout\)/.test(mainSrc));
+  check('audio pipe death recovery bounded', /function onAudioPipeDead/.test(mainSrc) && /ctx\.audioPipeDead=true/.test(mainSrc)
+    && /stopAudioSilence\(ctx\)/.test(mainSrc) && /lastAudioError='Audio pipe closed/.test(mainSrc));
+
+  // Shared restart budget: cap + backoff + window expiry, denied is free.
+  {
+    const budget = rel.createRestartBudget({ max: 3, windowMs: 300000 });
+    const t0 = 1000000;
+    const a = budget.tryAcquire(t0), b = budget.tryAcquire(t0 + 1000), c = budget.tryAcquire(t0 + 2000);
+    check('restart budget allows cap with backoff', a.allowed && b.allowed && c.allowed && a.delayMs < b.delayMs && b.delayMs < c.delayMs);
+    check('restart budget cap denies', budget.tryAcquire(t0 + 3000).allowed === false && budget.used(t0 + 3000) === 3);
+    check('restart budget window expiry', budget.tryAcquire(t0 + 300001).allowed === true);
+  }
+  check('all restart paths share budget + standby cap', (mainSrc.match(/allowRestart\(\)/g) || []).length >= 5
+    && /function stopToStandby/.test(mainSrc) && /captureDesired=false;gameModeResumeCapture=false/.test(mainSrc)
+    && /suppressedNotices:noticeThrottle\.suppressed/.test(mainSrc));
+
+  // Notice throttle: one toast per incident per minute, repeats counted.
+  {
+    const throttle = rel.createNoticeThrottle({ windowMs: 60000 });
+    const t0 = 5000000;
+    check('notice throttle first shows', throttle.shouldShow('Capture restarting', 'Encoder exited with code 1', t0) === true);
+    check('notice throttle identical suppressed', throttle.shouldShow('Capture restarting', 'Encoder exited with code 1', t0 + 5000) === false);
+    check('notice throttle digit-normalized signature', throttle.shouldShow('Capture restarting', 'Encoder exited with code 2', t0 + 6000) === false && throttle.suppressed === 2);
+    check('notice throttle different incident shows', throttle.shouldShow('Clip saved!', 'Wicked_1.mkv', t0 + 7000) === true);
+    check('notice throttle window expiry shows again', throttle.shouldShow('Capture restarting', 'Encoder exited with code 1', t0 + 61000) === true);
+  }
+  check('notice() throttled in main', /if\(!noticeThrottle\.shouldShow\(title,body\)\)return;/.test(mainSrc));
+
+  // Standby by default: migration + launch decision + manual-stop intent.
+  check('legacy stored autoStart ignored', (() => { const n = u.normalizeSettings({ autoStart: true }, {}); return n.startCaptureOnOpen === false && !('autoStart' in n); })());
+  check('stored startCaptureOnOpen honored', u.normalizeSettings({ startCaptureOnOpen: true }, {}).startCaptureOnOpen === true);
+  check('legacy autoStart ignored on launch-load path', u.normalizeSettings(u.DEFAULT_SETTINGS, { autoStart: true }).startCaptureOnOpen === false);
+  check('explicit new-key toggle honored', u.normalizeSettings({}, { startCaptureOnOpen: true }).startCaptureOnOpen === true
+    && u.normalizeSettings({ startCaptureOnOpen: true }, { startCaptureOnOpen: false }).startCaptureOnOpen === false);
+  check('junk startCaptureOnOpen coerced off', u.normalizeSettings({ startCaptureOnOpen: 'yes' }, {}).startCaptureOnOpen === false);
+  check('launch decision matrix', rel.shouldStartCaptureOnOpen({}) === false
+    && rel.shouldStartCaptureOnOpen({ startCaptureOnOpen: false }) === false
+    && rel.shouldStartCaptureOnOpen({ startCaptureOnOpen: true }) === true
+    && rel.shouldStartCaptureOnOpen({ startCaptureOnOpen: true, gameMode: true }) === false
+    && rel.shouldStartCaptureOnOpen(null) === false);
+  check('manual stop suppresses auto-restart', rel.shouldAutoRestart({ captureDesired: false, wasRecording: true }) === false
+    && /function requestCaptureStop\(\)\{captureDesired=false/.test(mainSrc));
+  check('launch standby wiring', /captureDesired=shouldStartCaptureOnOpen\(settings\)/.test(mainSrc)
+    && /if\(state\.captureDesired&&!state\.settings\.gameMode\)await start\(\)/.test(captureSrc)
+    && !/settings\.autoStart/.test(captureSrc)
+    && /Standby — not recording/.test(mainSrc) && /STANDBY — NOT RECORDING/.test(rendererSrc)
+    && /Start capture when Wicked Clips opens/.test(indexSrc) && /Off by default/.test(indexSrc));
+  // Installer identity frozen: same appId/productName, no guid override, so
+  // upgrades (incl. from the pre-rename folder) and the update feed keep working.
+  check('installer identity preserved', /appId: com\.wickeddevelopment\.clips/.test(builderYml)
+    && /productName: Wicked Clips/.test(builderYml) && !/^\s+guid:/m.test(builderYml)
+    && /perMachine: true/.test(builderYml) && /repo: WickedKlipz/.test(builderYml));
   console.log('Unit tests        :', failed ? `FAIL ${failed}/${passed + failed}` : `OK ${passed}/${passed}`);
   if (failed) process.exitCode = 1;
 })().catch(e => { console.log('Unit tests        : FAIL', e && e.message || e); process.exitCode = 1; });

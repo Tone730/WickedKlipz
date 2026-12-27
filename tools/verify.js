@@ -579,7 +579,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
     && /id="shotRecent"/.test(overlayHtml) && /screenshotQuick/.test(overlaySrc) && /renderShots/.test(overlaySrc));
   check('panel hides before capture and restores', /function hideSideForShot\(\)/.test(mainSrc)
     && /function restoreSideAfterShot\(\)/.test(mainSrc) && /side\.setContentProtection\(true\)/.test(mainSrc)
-    && /hideSideForShot\(\);\n    const delay/.test(mainSrc));
+    && /hideSideForShot\(\);\r?\n\s*const delay/.test(mainSrc));
   // Standby contract: the screenshot entry points must not start, stop or
   // otherwise depend on the replay buffer (no capture dispatch/intent).
   const shotPath = mainSrc.slice(mainSrc.indexOf('async function quickScreenshot'), mainSrc.indexOf('// Phase 8 share flow for stills'))

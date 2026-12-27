@@ -22,7 +22,7 @@ try {
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
-  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js', 'lib/share.js', 'lib/zip.js', 'lib/pipe-guard.js', 'lib/screenshot.js'];
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js', 'lib/share.js', 'lib/zip.js', 'lib/pipe-guard.js', 'lib/screenshot.js', 'lib/downloads.js'];
 
 console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
 console.log('Files in ASAR     :', files.length || 'SKIP');
@@ -405,7 +405,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','app/lib/share.js','app/lib/zip.js','app/lib/pipe-guard.js','app/lib/screenshot.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','app/lib/share.js','app/lib/zip.js','app/lib/pipe-guard.js','app/lib/screenshot.js','app/lib/downloads.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -850,6 +850,57 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
     check('phase10 offline download fetches nothing stale', after.state === 'available' && after.version === '1.4.1'
       && m.downloadedVersions.length === 0 && /nothing was downloaded yet/.test(after.message || ''));
   }
+  // Phase 12: install/download counter — public GitHub counts only, mocked
+  // API. No telemetry: aggregation, cache, rate-limit and offline states.
+  const dl = require('../app/lib/downloads');
+  const fakeReleases = [
+    { tag_name: 'v1.4.2', prerelease: false, published_at: '2026-12-27T21:00:00Z', assets: [
+      { name: 'latest.yml', download_count: 99 },
+      { name: 'WickedClips-Setup-1.4.2.exe', download_count: 7 },
+      { name: 'WickedClips-Setup-1.4.2.exe.blockmap', download_count: 50 }] },
+    { tag_name: 'v1.4.1', prerelease: false, assets: [
+      { name: 'WickedClips-Setup-1.4.1.exe', download_count: 3 }] },
+    { tag_name: 'v9.9.9-beta', prerelease: true, assets: [
+      { name: 'WickedClips-Setup-9.9.9.exe', download_count: 100 }] },
+    { tag_name: 'v0.0.1', draft: true, assets: [
+      { name: 'WickedClips-Setup-0.0.1.exe', download_count: 1000 }] },
+    { tag_name: 'v0.0.2', assets: [{ name: 'notes.txt', download_count: 5 }] },
+  ];
+  eq('downloads aggregate installer only', (() => { const a = dl.aggregateDownloads(fakeReleases);
+    return [a.total, a.latest.version, a.latest.downloads, a.versions.length]; })(), [110, '1.4.2', 7, 3]);
+  check('downloads asset filter', dl.isInstallerAsset('WickedClips-Setup-1.4.2.exe') === true
+    && dl.isInstallerAsset('WickedClips-Setup-1.4.2.exe.blockmap') === false
+    && dl.isInstallerAsset('latest.yml') === false);
+  eq('downloads junk input safe', dl.aggregateDownloads(null), { total: 0, latest: null, versions: [] });
+  check('downloads error labels plain', /rate limit/.test(dl.friendlyDownloadError(null, 403, '0'))
+    && /offline/.test(dl.friendlyDownloadError(new Error('getaddrinfo ENOTFOUND api.github.com')))
+    && /No releases/.test(dl.friendlyDownloadError(null, 404)));
+  {
+    let calls = 0, clock = 1000000;
+    const counter = dl.createDownloadCounter({ now: () => clock, fetchImpl: async () => {
+      calls++; return { ok: true, status: 200, headers: { get: () => null }, json: async () => fakeReleases }; } });
+    const first = await counter.get();
+    const second = await counter.get();
+    check('downloads fetch + cache', first.ok && first.total === 110 && second.cached === true && calls === 1);
+    clock += dl.MIN_REFRESH_MS + 1;
+    const forced = await counter.get({ force: true });
+    check('downloads manual refresh after throttle', forced.cached === false && calls === 2);
+    clock += 1000;
+    const throttled = await counter.get({ force: true });
+    check('downloads refresh throttled', throttled.cached === true && calls === 2);
+  }
+  {
+    const offline = dl.createDownloadCounter({ fetchImpl: async () => { throw new Error('fetch failed ENOTFOUND'); } });
+    const r = await offline.get();
+    check('downloads offline plain state', r.ok === false && /offline/.test(r.error));
+    const limited = dl.createDownloadCounter({ fetchImpl: async () => (
+      { ok: false, status: 403, headers: { get: h => h === 'x-ratelimit-remaining' ? '0' : null } }) });
+    const r2 = await limited.get();
+    check('downloads rate-limit plain state', r2.ok === false && /rate limit/.test(r2.error));
+  }
+  check('downloads UI + no-telemetry label wired', /id="downloadStats"/.test(indexSrc)
+    && /Downloads ≈ installs/.test(indexSrc) && /No tracking/.test(indexSrc)
+    && /downloadStats/.test(rendererSrc) && /download-stats/.test(mainSrc));
   check('updater banner + settings wired', /id="updateBannerAction"/.test(indexSrc) && /updateBannerLater/.test(rendererSrc)
     && /wicked-update-dismissed/.test(rendererSrc) && /downloadUpdate\(\)/.test(rendererSrc)
     && /autoUpdateCheck:\$\('autoUpdateCheck'\)\.checked/.test(rendererSrc));

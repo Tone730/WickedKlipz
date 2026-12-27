@@ -29,6 +29,7 @@ const {app,BrowserWindow,desktopCapturer,session,ipcMain,globalShortcut,Tray,Men
 const fs=require('node:fs'),https=require('node:https'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process'),{pathToFileURL}=require('node:url');
 const {DURATIONS,DEFAULT_SETTINGS,QUALITY_PRESETS,normalizeSettings,validateHotkey,fmt,human,estimateOutput,normalizeTrim,clipsToPrune,clipsToPruneBytes,sanitizeClipPrefix,sanitizeClipLabel,sanitizeClipTags}=require('./lib/clip-utils');
 const {createUpdater}=require('./lib/updater');
+const {createDownloadCounter}=require('./lib/downloads');
 const {listSegments,selectSegments,staleSegments,concatListContent}=require('./lib/segments');
 const {stopChild,planOrphanSweep,moveFile,shouldAutoRestart,shouldStartCaptureOnOpen,createRestartBudget,createNoticeThrottle}=require('./lib/reliability');
 const {sanitizeAudioDevices,planAudioRecovery,nativeAudioBitrate}=require('./lib/audio-helper');
@@ -1431,4 +1432,7 @@ ipcMain.handle('update-status',()=>updater?updater.status():{state:app.isPackage
 ipcMain.handle('update-check',()=>updater?updater.check():{state:app.isPackaged?'unconfigured':'dev',currentVersion:app.getVersion()});
 ipcMain.handle('update-download',()=>updater?updater.download():{state:app.isPackaged?'unconfigured':'dev',currentVersion:app.getVersion()});
 ipcMain.handle('update-install',()=>updater?updater.install():false);
+// Public GitHub download counts only — no telemetry, nothing about the user leaves the PC.
+const downloadCounter=createDownloadCounter();
+ipcMain.handle('download-stats',(_e,force)=>downloadCounter.get({force:!!force}));
 ipcMain.handle('open-url',async(_e,url)=>{let parsed;try{parsed=new URL(String(url||''))}catch{throw Error('Invalid link.')}if(parsed.protocol!=='https:'||!['discord.gg','discord.com','www.discord.com'].includes(parsed.hostname))throw Error('Only Discord invite links can be opened.');await shell.openExternal(parsed.href);return true});

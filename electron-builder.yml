@@ -47,6 +47,21 @@ win:
   target:
     - nsis
   icon: app/assets/icon.ico
+  # Builds are unsigned until a code-signing certificate exists. Without this,
+  # electron-updater rejects every unsigned update installer. Integrity still
+  # comes from the SHA-512 in latest.yml (same GitHub Release, over HTTPS);
+  # SmartScreen may still warn. Remove this line once builds are signed and
+  # publisherName is configured. See docs/RELEASING.md.
+  verifyUpdateCodeSignature: false
+
+# In-app updates read this feed: electron-builder writes app-update.yml into
+# the packaged app and, when publishing, uploads the NSIS installer +
+# latest.yml (+ .blockmap) to the GitHub Release for the version tag.
+publish:
+  provider: github
+  owner: Tone730
+  repo: WickedKlipz
+  releaseType: release
 
 nsis:
   oneClick: false
@@ -54,4 +69,3 @@ nsis:
   allowToChangeInstallationDirectory: true
   artifactName: "WickedClips-Setup-${version}.${ext}"
 
-# No publish feed: auto-update is disabled and no GitHub release is published.

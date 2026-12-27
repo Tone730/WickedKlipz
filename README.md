@@ -13,13 +13,14 @@ Wicked Clips is a Windows desktop replay recorder and screenshot tool (Electron)
 - **Exports**: Discord MP4, GIF, and 9:16 vertical exports with optional frame-accurate trim.
 - **Screenshots**: frozen-frame region/full/window capture with annotation and local OCR.
 - **Diagnostics**: live capture health, encoder/backend info, export test, and copyable report.
+- **Updates**: automatic check with in-app banner, one-click download and restart-to-install (Settings → Updates).
 - **Low-resource mode** (Settings, off by default): lower capture bitrate, larger chunks, slower background checks and lighter exports for gaming on modest PCs.
 - **Library extras**: clips tagged with their game/window source (searchable), optional storage size cap, clip name prefix, cancel-export, mic cleanup toggle and bookmark-also-saves-clip toggle (all off by default). See `docs/FEATURE-RESEARCH.md` for the related-apps research behind these.
 
 ## Safety / product constraints
 
-- Auto-update is **off**. The in-app update check is disabled until a real signed release channel is intentionally configured.
-- No code signing is configured until an EV certificate is purchased.
+- **In-app updates**: the installed app checks GitHub Releases on launch (Settings → Updates, on by default), shows a banner when a newer version exists, and downloads/installs only when the user clicks **Update now** → **Restart & install**. No repo or link hunting. See `docs/RELEASING.md`.
+- No code signing is configured until an EV certificate is purchased, so SmartScreen may warn on install; update integrity is the SHA-512 in `latest.yml` (see `docs/RELEASING.md`).
 - Packaged builds use ASAR. Installed builds must be updated with the full NSIS installer (no hot-swap patching of installed app.asar).
 - Full-desktop captures must stay clean: no app UI/overlay/error toast should be baked into saved clips.
 

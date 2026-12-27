@@ -44,3 +44,9 @@
 .dash-actions{display:flex;align-items:center;gap:10px}.still-preview{object-fit:contain;background:#09090b}.recent-clip img,.favorite-card img{width:100%;height:100%;object-fit:cover;display:block}.mini-still{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}.clip-glyph.still{background:#37253c;color:#f1a7ff;font-size:16px}
 
 
+.update-banner{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:14px 0 4px;padding:14px 18px;border:1px solid #a6293c;border-radius:16px;background:linear-gradient(130deg,#2b1018,#151114 65%);box-shadow:0 0 24px #ff1a3226}
+.update-banner-text{display:flex;flex-direction:column;gap:4px;min-width:0}
+.update-banner-text strong{font-size:13px}
+.update-banner-text small{color:#c3aab2;font-size:11px;line-height:1.5}
+.update-banner-actions{display:flex;gap:9px;flex-shrink:0}
+#updateBtn.has-update{color:#ff8fa0;font-weight:850}

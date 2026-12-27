@@ -28,9 +28,19 @@ if (!fs.existsSync(source)) fail('missing source ' + path.relative(root, source)
 for (const out of outputs) fs.mkdirSync(path.dirname(out), { recursive: true });
 
 function run(command, args, options = {}) {
-  const result = spawnSync(command, args, { stdio: 'inherit', windowsHide: true, ...options });
+  const result = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, ...options });
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
   if (result.error) fail(command + ' could not start: ' + result.error.message);
-  if (result.status !== 0) fail(command + ' exited with code ' + result.status);
+  if (result.status !== 0) {
+    // Surface compiler errors as CI annotations too: job logs are not always
+    // readable after the fact, and a bare exit code wastes a whole round.
+    const tail = String(result.stdout || '') + String(result.stderr || '');
+    for (const line of tail.split(/\r?\n/).filter(l => /error/i.test(l)).slice(0, 10)) {
+      console.log('::error::build-audio: ' + line.trim());
+    }
+    fail(command + ' exited with code ' + result.status);
+  }
 }
 
 const override = process.env.WICKED_AUDIO_CXX;
@@ -58,13 +68,24 @@ if (override) {
       '"Desktop development with C++" workload, or set WICKED_AUDIO_CXX.');
   }
   const obj = path.join(root, 'bin', 'WickedAudio.obj');
-  const cl = [
-    'cl', '/nologo', '/O2', '/EHsc', '/std:c++17', '/W3',
-    '/Fe:' + outputs[0], '/Fo:' + obj, source,
-    '/link', 'ole32.lib', 'uuid.lib', 'propsys.lib',
-  ].map(a => (a.includes(' ') ? '"' + a + '"' : a)).join(' ');
-  run('cmd.exe', ['/d', '/s', '/c', '"' + vcvars + '" >nul && ' + cl]);
-  try { fs.unlinkSync(obj); } catch { /* obj cleanup is best-effort */ }
+  // A generated .bat is the reliable way to run vcvars + cl: passing the
+  // quoted vcvars path through cmd.exe /c argument quoting mangles it.
+  const bat = path.join(root, 'bin', 'build-wickedaudio.bat');
+  fs.writeFileSync(bat, [
+    '@echo off',
+    'call "' + vcvars + '" >nul',
+    'if errorlevel 1 exit /b %errorlevel%',
+    'cl /nologo /O2 /EHsc /std:c++17 /W3 /Fe:"' + outputs[0] + '" /Fo:"' + obj +
+      '" "' + source + '" /link ole32.lib uuid.lib propsys.lib',
+    'exit /b %errorlevel%',
+    '',
+  ].join('\r\n'));
+  try {
+    run('cmd.exe', ['/d', '/c', bat]);
+  } finally {
+    try { fs.unlinkSync(bat); } catch { /* cleanup is best-effort */ }
+    try { fs.unlinkSync(obj); } catch { /* cleanup is best-effort */ }
+  }
 } else {
   console.log('build-audio: SKIP (not Windows and WICKED_AUDIO_CXX is not set; ' +
     'the release workflow builds WickedAudio.exe from source on Windows)');

@@ -903,10 +903,12 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
     && /downloadStats/.test(rendererSrc) && /download-stats/.test(mainSrc));
   // Phase 13: separate mic + game tracks with export sliders.
   const at = require('../app/lib/audio-tracks');
-  check('separate tracks default ON + mix defaults', u.DEFAULT_SETTINGS.separateAudioTracks === true
+  check('separate tracks default OFF + mix defaults', u.DEFAULT_SETTINGS.separateAudioTracks === false
     && u.DEFAULT_SETTINGS.gameVolume === 100 && u.DEFAULT_SETTINGS.micVolume === 100
+    && u.normalizeSettings(u.DEFAULT_SETTINGS, {}).separateAudioTracks === false
+    && u.normalizeSettings(u.DEFAULT_SETTINGS, { separateAudioTracks: true }).separateAudioTracks === true
     && u.normalizeSettings(u.DEFAULT_SETTINGS, { separateAudioTracks: false }).separateAudioTracks === false
-    && u.normalizeSettings({ separateAudioTracks: 'x', gameVolume: 999 }, {}).separateAudioTracks === true
+    && u.normalizeSettings({ separateAudioTracks: 'x', gameVolume: 999 }, {}).separateAudioTracks === false
     && u.normalizeSettings({ gameVolume: 999 }, {}).gameVolume === 150);
   eq('mix sanitize clamps + mutes', at.sanitizeMix({ gameVolume: 200, micVolume: -5, micMuted: true }),
     { gameVolume: 150, micVolume: 0, gameMuted: false, micMuted: true });

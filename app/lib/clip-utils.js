@@ -5,7 +5,7 @@ const DEFAULT_SETTINGS=Object.freeze({
   // Lighter out-of-the-box replay: 720p/30 uses a fraction of the CPU of 1080p/60.
   // The Max Quality preset still switches to native/60 when the PC can afford it.
   captureSourceId:'',captureSourceName:'',captureMode:'desktop',fps:30,quality:'efficient',resolution:'720p',
-  shotMode:'region',shotDelay:0,shotCopy:true,shotFormat:'png',shotJpgQuality:90,shotCursor:false,shotMagnifier:false,shotLastRegion:null,separateAudioTracks:true,gameVolume:100,micVolume:100,gameMuted:false,micMuted:false,shotLabel:'',storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
+  shotMode:'region',shotDelay:0,shotCopy:true,shotFormat:'png',shotJpgQuality:90,shotCursor:false,shotMagnifier:false,shotLastRegion:null,separateAudioTracks:false,gameVolume:100,micVolume:100,gameMuted:false,micMuted:false,shotLabel:'',storageCapGB:0,micNoiseSuppression:false,bookmarkSavesClip:false,clipNamePrefix:'Wicked',
   notifications:true,toastOverlay:true,soundAlerts:true,launchAtLogin:false,startCaptureOnOpen:false,gameMode:false,lowResource:false,autoUpdateCheck:true,cloudUpload:false,audioMode:'system',audioDeviceId:'default',output:'',maxClips:50
 });
 // One-click quality presets. Values map onto the existing capture knobs so
@@ -75,7 +75,10 @@ function normalizeSettings(current,patch={}){
   if(typeof out.autoUpdateCheck!=='boolean')out.autoUpdateCheck=true;
   if(!['region','freeform','full','window'].includes(out.shotMode))out.shotMode='region';
   if(typeof out.shotMagnifier!=='boolean')out.shotMagnifier=false;
-  if(typeof out.separateAudioTracks!=='boolean')out.separateAudioTracks=true;
+  // Separate tracks opt-in (default OFF, John's rule): new installs and
+  // settings files without the key stay off; an explicit stored/patch
+  // boolean is respected as the user's choice.
+  if(typeof out.separateAudioTracks!=='boolean')out.separateAudioTracks=false;
   for(const k of ['gameVolume','micVolume']){const n=asNumber(out[k]);out[k]=Number.isFinite(n)?Math.max(0,Math.min(150,Math.round(n))):100}
   for(const k of ['gameMuted','micMuted'])if(typeof out[k]!=='boolean')out[k]=false;
   out.shotLastRegion=sanitizeLastRegionSetting(out.shotLastRegion);

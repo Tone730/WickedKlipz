@@ -697,10 +697,10 @@ async function recordStart(container='webm'){
   const inputFormat=container==='mp4'?'mp4':container==='matroska'?'matroska':'webm';
   const args=['-hide_banner','-loglevel','warning','-fflags','+genpts','-f',inputFormat,'-i','pipe:0'];
   if(useNative){args.push('-thread_queue_size','128','-f','f32le','-ar','48000','-ac','2','-i','pipe:3')}
-  // Separate tracks (default ON, Settings toggle): Mix + Game + Microphone
+  // Separate tracks (off by default, Settings toggle): Mix + Game + Microphone
   // preserved in the clip so export sliders can remix later. See lib/audio-tracks.
   args.push(...captureAudioArgs({useNative,audioMode:settings.audioMode,
-    separate:settings.separateAudioTracks!==false,lowResource:settings.lowResource}));
+    separate:settings.separateAudioTracks===true,lowResource:settings.lowResource}));
   args.push('-f','segment','-segment_time','2','-reset_timestamps','1','-segment_format','matroska',path.join(dir,'seg_%09d.mkv'));
   const child=registerChild(spawn(ffmpegPath(),args,{stdio:['pipe','ignore','pipe',...(useNative?['pipe']:[])],windowsHide:true}));
   const ctx={child,dir,stderr:'',started:Date.now(),stopping:false,alive:true,audioChild:null,audioRecoveries:0,audioSilenceTimer:null,audioDeviceUsed:useNative?(settings.audioDeviceId||'default'):'',bytesDropped:0,overloaded:false,container,audioPipeDead:false,audioPipeError:null,stdinPipeDead:false,stdinPipeError:null};engine=ctx;ctx.audioPipeError=e=>onAudioPipeDead(ctx,e);ctx.stdinPipeError=e=>{if(!ctx.stopping)console.warn('Chunk write failed:',error(e))};lastAudioDevice=ctx.audioDeviceUsed;

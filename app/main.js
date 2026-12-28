@@ -37,6 +37,7 @@ const {sanitizeAudioDevices,planAudioRecovery,nativeAudioBitrate}=require('./lib
 const {CATBOX_ENDPOINT,validateCloudUpload,parseCatboxResponse,multipartParts}=require('./lib/cloud');
 const {DISCORD_TARGET_MB,DISCORD_TARGET_BYTES,fitsDiscordFree,nextRetryKbps,discordReadyLabel}=require('./lib/share');
 const {zipStored,splitParts,partName,rejoinNote}=require('./lib/zip');
+const {normalizeSpeed,slowDuration,slowMoPlan,montagePlan}=require('./lib/edit');
 const {clampRect:clampShotRect,displayCaptureSize,cursorToSource,shotFormat,shotQuality,shotMode:validShotMode,sanitizeShotLabel,shotFileName,planShotShare,isOwnWindowTitle}=require('./lib/screenshot');
 app.setAppUserModelId('com.wickeddevelopment.clips');
 // The capture worker is an intentionally hidden renderer: Windows sees it as occluded
@@ -1115,6 +1116,44 @@ async function runGif(clip,trim){
     throw Error('GIF exceeds 30 MB even at reduced settings; trim the clip shorter.')
   }catch(e){try{fs.unlinkSync(out)}catch{};throw Error('GIF export failed: '+error(e))}
 }
+async function runSlowMo(clip,mb,trim,opts={}){
+  const speed=normalizeSpeed(opts.speed);
+  if(!speed)throw Error('Pick a slow-mo speed: 25%, 50% or 75%.');
+  const trimmed=normalizeTrim(clip.duration,trim&&trim.start,trim&&trim.end),baseDur=trimmed?trimmed.duration:(clip.duration||60);
+  const dur=slowDuration(baseDur,speed),o=estimateOutput(dur,mb);
+  const out=unique(path.join(outputDir(),path.parse(clip.name).name+(trimmed?'_trim':'')+`_slow${Math.round(speed*100)}.mp4`));
+  const mixPlan=await exportMixPlan(clip,opts.mix);
+  const streams=await clipAudioStreams(clip);
+  const plan=slowMoPlan({speed,pitchCorrect:opts.pitchCorrect!==false,
+    audioSource:mixPlan?'[aout]':(streams.length?'0:a:0':null),mixFilter:mixPlan?mixPlan.filter:null,width:o.width,fps:o.fps});
+  try{return await encodeToTarget({clip,dur,o,out,kind:'discord',label:`Rendering slow-mo ${Math.round(speed*100)}%…`,build:(enc,kbps)=>[
+    '-y',...exportInput(clip,trimmed,opts.accurate),'-filter_complex',plan.filter,'-map',plan.videoLabel,...(plan.audioLabel?['-map',plan.audioLabel]:[]),'-r',String(o.fps),
+    ...codecArgs(enc,kbps),'-pix_fmt','yuv420p',...(plan.audioLabel?['-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2']:[]),'-movflags','+faststart',out
+  ]})}
+  catch(e){try{fs.unlinkSync(out)}catch{};throw Error('Slow-mo export failed: '+error(e))}
+}
+async function runMontage(ids,mb,opts={}){
+  if(processing)throw Error('Another export is already running.');
+  const list=(Array.isArray(ids)?ids:[]).map(id=>safeClip(id));
+  if(list.length<2)throw Error('Pick at least 2 clips for a montage.');
+  if(list.some(c=>c.kind==='still'))throw Error('Screenshots cannot go in a video montage.');
+  processing=true;for(const c of list)activeClipPaths.add(c.path);update();
+  try{
+    const items=[];
+    for(const c of list)items.push({duration:c.duration||await durationOf(c.path),hasAudio:(await clipAudioStreams(c)).length>0,
+      trim:opts.trims&&opts.trims[c.id]?normalizeTrim(c.duration,opts.trims[c.id].start,opts.trims[c.id].end):null});
+    const width=settings.lowResource?1280:1920,height=settings.lowResource?720:1080;
+    const plan=montagePlan(items,{transition:opts.transition==='fade'?'fade':'cut',width,height,fps:60});
+    const dur=plan.totalDuration,o=estimateOutput(dur,mb);
+    const out=unique(path.join(outputDir(),`Wicked-Montage-${list.length}clips.mp4`));
+    const pseudo={label:'Montage',tags:[],source:''};
+    return await encodeToTarget({clip:pseudo,dur,o,out,kind:'discord',label:`Building montage (${list.length} clips)…`,build:(enc,kbps)=>[
+      '-y',...list.flatMap(c=>['-i',c.path]),'-filter_complex',plan.filter,'-map',plan.videoLabel,'-map',plan.audioLabel,'-r',String(o.fps),
+      ...codecArgs(enc,kbps),'-pix_fmt','yuv420p','-c:a','aac','-b:a',`${o.audioKbps}k`,'-ac','2','-movflags','+faststart',out
+    ]});
+  }catch(e){throw Error('Montage failed: '+error(e))}
+  finally{processing=false;for(const c of list)activeClipPaths.delete(c.path);update();enforceRetention().catch(()=>{})}
+}
 function runExport(clip,target,trim,opts={}){
   if(clip.kind==='still')throw Error('Screenshots are PNG files already. Copy or open them directly.');
   if(processing)throw Error('Another export is already running.');
@@ -1122,6 +1161,7 @@ function runExport(clip,target,trim,opts={}){
     try{const format=opts.format||'mp4';
       if(format==='gif')return await runGif(clip,trim);
       if(format==='vertical')return await runVertical(clip,target,trim,opts.accurate,opts.mix);
+      if(format==='slowmo')return await runSlowMo(clip,target,trim,opts);
       return await runDiscordMp4(clip,target,trim,opts.accurate,sanitizeClipLabel(opts.caption),opts.mix);
     }finally{processing=false;activeClipPaths.delete(clip.path);update();if(!batching)enforceRetention().catch(()=>{})}};
   return task()
@@ -1343,6 +1383,7 @@ ipcMain.handle('clip-url',(_e,id)=>{const c=clips.find(x=>x.id===String(id));ret
 ipcMain.handle('open-clip',(_e,id)=>shell.showItemInFolder(safeClip(id).path));
 // opts: {format:'mp4'|'gif'|'vertical', accurate:boolean}. GIF ignores the size target.
 ipcMain.handle('export',(_e,id,mb,trim,opts)=>runExport(safeClip(id),Math.max(8,Math.min(500,+mb||settings.discordMB)),trim,opts||{}));
+ipcMain.handle('montage',(_e,ids,mb,opts)=>{const list=Array.isArray(ids)?[...new Set(ids.filter(x=>typeof x==='string'))]:[];return runMontage(list,Math.max(8,Math.min(500,+mb||settings.discordMB)),opts||{})});
 ipcMain.handle('batch-export',(_e,ids,mb,format,accurate)=>{const list=Array.isArray(ids)?[...new Set(ids.filter(x=>typeof x==='string'))]:[];if(!list.length)throw Error('Select at least one clip.');if(list.length>50)throw Error('Select 50 clips or fewer per batch.');return runBatch(list,Math.max(8,Math.min(500,+mb||settings.discordMB)),format||'mp4',!!accurate)});
 ipcMain.handle('highlights',(_e,id)=>findAudioHighlights(id));
 // Rename a saved clip on disk and in the catalog. Illegal path characters are

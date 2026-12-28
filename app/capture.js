@@ -93,7 +93,7 @@ async function stop(){if(stopping)return;stopping=true;
   if(stream)stream.getTracks().forEach(t=>t.stop());if(micStream)micStream.getTracks().forEach(t=>t.stop());if(streamAudioContext)await streamAudioContext.close().catch(()=>{});
  }finally{clearInterval(healthTimer);healthTimer=null;recorder=null;stream=null;micStream=null;streamAudioContext=null;activeAudio=false;pendingBytes=0;stopping=false;try{collectHealth()}catch{}}}
 async function toggle(){if(starting||stopping)return;if(recorder)await stop();else await start()}
-async function reconfigure({id,patch}){try{state=await window.wicked.state();const changes=patch||{};const captureKeys=['resolution','fps','quality','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName','lowResource'];const changed=k=>k in changes&&String(changes[k]??'')!==String(state.settings[k]??'');const modified=captureKeys.some(changed);const active=!!recorder;
+async function reconfigure({id,patch}){try{state=await window.wicked.state();const changes=patch||{};const captureKeys=['resolution','fps','quality','audioMode','audioDeviceId','captureMode','captureSourceId','captureSourceName','lowResource','separateAudioTracks'];const changed=k=>k in changes&&String(changes[k]??'')!==String(state.settings[k]??'');const modified=captureKeys.some(changed);const active=!!recorder;
    if(active&&modified)await stop();const next={...changes};for(const k of captureKeys)if(!changed(k))delete next[k];await window.wicked.settings(next);if(active&&modified){await start();if(!recorder)throw Error('Replay could not restart with the new settings.')}
    window.wicked.completeReconfigure({id,ok:true});
  }catch(e){window.wicked.completeReconfigure({id,ok:false,error:error(e)})}}

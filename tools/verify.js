@@ -22,7 +22,7 @@ try {
 
 const required = ['main.js', 'preload.js', 'capture.js', 'renderer.js', 'overlay.js', 'package.json',
   'index.html', 'capture.html', 'overlay.html', 'screenshot.html', 'screenshot.js', 'screenshot.css',
-  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js', 'lib/share.js', 'lib/zip.js', 'lib/pipe-guard.js', 'lib/screenshot.js', 'lib/downloads.js'];
+  'lib/clip-utils.js', 'lib/segments.js', 'lib/updater.js', 'lib/reliability.js', 'lib/audio-helper.js', 'lib/cloud.js', 'lib/share.js', 'lib/zip.js', 'lib/pipe-guard.js', 'lib/screenshot.js', 'lib/downloads.js', 'lib/audio-tracks.js'];
 
 console.log('Pristine app.asar :', originalHash ? `${originalHash} (${fs.statSync(pristine).size} bytes)` : 'SKIP (not in repo / root deps not installed)');
 console.log('Files in ASAR     :', files.length || 'SKIP');
@@ -124,7 +124,7 @@ const audioBundledInApp = (() => {
     && /for\(const cmd of activeChildren\)\{try\{cmd\.kill\(\)\}/.test(mainSrc)
     && /stopChild\(ctx\.audioChild/.test(mainSrc)
     && /planAudioRecovery/.test(mainSrc) && /startAudioSilence/.test(mainSrc)
-    && /nativeAudioBitrate\(settings\.lowResource\)/.test(mainSrc)
+    && /captureAudioArgs\(\{useNative,audioMode:settings\.audioMode/.test(mainSrc)
     && /audioHelper:\{bundled:true/.test(mainSrc)
     && /AUDCLNT_E_DEVICE_INVALIDATED/.test(cpp) && /return 3/.test(cpp)
     && /Nothing to install or run separately/.test(overlaySrc)
@@ -405,7 +405,7 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   const eq = (name, a, b) => check(name + ` (${JSON.stringify(a)} === ${JSON.stringify(b)})`, JSON.stringify(a) === JSON.stringify(b));
 
   for (const rel of ['app/main.js','app/preload.js','app/renderer.js','app/capture.js','app/overlay.js','app/screenshot.js',
-    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','app/lib/share.js','app/lib/zip.js','app/lib/pipe-guard.js','app/lib/screenshot.js','app/lib/downloads.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
+    'app/lib/clip-utils.js','app/lib/segments.js','app/lib/updater.js','app/lib/reliability.js','app/lib/audio-helper.js','app/lib/cloud.js','app/lib/share.js','app/lib/zip.js','app/lib/pipe-guard.js','app/lib/screenshot.js','app/lib/downloads.js','app/lib/audio-tracks.js','tools/verify.js','tools/smoke.js','tools/pack-asar.js','tools/sha256.js','tools/build-audio.js','tools/stage-ffmpeg.js']) {
     try { new vm.Script(fs.readFileSync(path.join(root, rel), 'utf8'), { filename: rel }); check('syntax ' + rel, true); }
     catch (e) { check('syntax ' + rel + ' ' + e.message, false); }
   }
@@ -901,6 +901,55 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('downloads UI + no-telemetry label wired', /id="downloadStats"/.test(indexSrc)
     && /Downloads ≈ installs/.test(indexSrc) && /No tracking/.test(indexSrc)
     && /downloadStats/.test(rendererSrc) && /download-stats/.test(mainSrc));
+  // Phase 13: separate mic + game tracks with export sliders.
+  const at = require('../app/lib/audio-tracks');
+  check('separate tracks default OFF + mix defaults', u.DEFAULT_SETTINGS.separateAudioTracks === false
+    && u.DEFAULT_SETTINGS.gameVolume === 100 && u.DEFAULT_SETTINGS.micVolume === 100
+    && u.normalizeSettings(u.DEFAULT_SETTINGS, {}).separateAudioTracks === false
+    && u.normalizeSettings(u.DEFAULT_SETTINGS, { separateAudioTracks: true }).separateAudioTracks === true
+    && u.normalizeSettings(u.DEFAULT_SETTINGS, { separateAudioTracks: false }).separateAudioTracks === false
+    && u.normalizeSettings({ separateAudioTracks: 'x', gameVolume: 999 }, {}).separateAudioTracks === false
+    && u.normalizeSettings({ gameVolume: 999 }, {}).gameVolume === 150);
+  eq('mix sanitize clamps + mutes', at.sanitizeMix({ gameVolume: 200, micVolume: -5, micMuted: true }),
+    { gameVolume: 150, micVolume: 0, gameMuted: false, micMuted: true });
+  check('capture separate args mix/game/mic titled', (() => {
+    const a = at.captureAudioArgs({ useNative: true, audioMode: 'both', separate: true, lowResource: false }).join(' ');
+    return /title=Mix/.test(a) && /title=Game/.test(a) && /title=Microphone/.test(a)
+      && /asplit=2/.test(a) && /aresample=async=1/.test(a) && /-b:a:2 96k/.test(a);
+  })());
+  check('capture single-track fallback args', (() => {
+    const off = at.captureAudioArgs({ useNative: true, audioMode: 'both', separate: false }).join(' ');
+    const browser = at.captureAudioArgs({ useNative: false, audioMode: 'both', separate: true }).join(' ');
+    const systemOnly = at.captureAudioArgs({ useNative: true, audioMode: 'system', separate: true }).join(' ');
+    return !/title=Microphone/.test(off) && /amix/.test(off)
+      && browser.includes('-map 0:a?') && /title=Game/.test(systemOnly) && !/amix/.test(systemOnly);
+  })());
+  eq('parse audio streams with titles', at.parseAudioStreams([
+    '  Stream #0:0: Video: h264, 1920x1080',
+    '  Stream #0:1: Audio: opus, 48000 Hz, stereo (default)',
+    '      title           : Mix',
+    '  Stream #0:2: Audio: opus, 48000 Hz, stereo',
+    '      title           : Game',
+    '  Stream #0:3: Audio: opus, 48000 Hz, stereo',
+    '      title           : Microphone'].join('\n')),
+    [{ index: 1, codec: 'opus', title: 'Mix' }, { index: 2, codec: 'opus', title: 'Game' },
+     { index: 3, codec: 'opus', title: 'Microphone' }]);
+  check('identify tracks title + position + old single', (() => {
+    const three = at.identifyTracks([{ index: 1, title: '' }, { index: 2, title: '' }, { index: 3, title: '' }]);
+    const one = at.identifyTracks([{ index: 1, title: '' }]);
+    return three.separate && three.game.index === 2 && three.mic.index === 3
+      && !one.separate && one.mix.index === 1;
+  })());
+  check('export plan default uses mix, sliders remix', (() => {
+    const streams = [{ index: 1, title: 'Mix' }, { index: 2, title: 'Game' }, { index: 3, title: 'Microphone' }];
+    const plan = at.exportAudioPlan(streams, { gameVolume: 50, micMuted: true });
+    return at.exportAudioPlan(streams, {}) === null
+      && /\[0:2\].*volume=0\.50/.test(plan.filter) && /\[0:3\].*volume=0\.00/.test(plan.filter)
+      && at.exportAudioPlan([{ index: 1, title: '' }], { micMuted: true }) === null;
+  })());
+  check('mix sliders + toggle wired', /id="gameVolume"/.test(indexSrc) && /id="micVolume"/.test(indexSrc)
+    && /id="separateAudioTracks"/.test(indexSrc) && /currentMix/.test(rendererSrc)
+    && /captureAudioArgs/.test(mainSrc) && /exportMixPlan/.test(mainSrc));
   check('updater banner + settings wired', /id="updateBannerAction"/.test(indexSrc) && /updateBannerLater/.test(rendererSrc)
     && /wicked-update-dismissed/.test(rendererSrc) && /downloadUpdate\(\)/.test(rendererSrc)
     && /autoUpdateCheck:\$\('autoUpdateCheck'\)\.checked/.test(rendererSrc));

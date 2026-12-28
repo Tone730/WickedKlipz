@@ -950,6 +950,39 @@ for (const binName of ['WickedAudio.exe', 'ffmpeg.exe']) {
   check('mix sliders + toggle wired', /id="gameVolume"/.test(indexSrc) && /id="micVolume"/.test(indexSrc)
     && /id="separateAudioTracks"/.test(indexSrc) && /currentMix/.test(rendererSrc)
     && /captureAudioArgs/.test(mainSrc) && /exportMixPlan/.test(mainSrc));
+  // Phase 14: slow-mo export + montage combine.
+  const ed = require('../app/lib/edit');
+  check('slow-mo speeds + duration math', ed.normalizeSpeed(0.25) === 0.25 && ed.normalizeSpeed(0.5) === 0.5
+    && ed.normalizeSpeed(0.75) === 0.75 && ed.normalizeSpeed(1) === null && ed.normalizeSpeed('x') === null
+    && ed.slowDuration(60, 0.5) === 120 && ed.slowDuration(60, 0.25) === 240);
+  check('slow-mo pitch-corrected atempo chain', ed.audioTempoFilter(0.25, true) === 'atempo=0.5,atempo=0.5'
+    && ed.audioTempoFilter(0.5, true) === 'atempo=0.5'
+    && /asetrate=48000\*0\.5/.test(ed.audioTempoFilter(0.5, false)));
+  check('slow-mo plan setpts + mix label + silent', (() => {
+    const plan = ed.slowMoPlan({ speed: 0.5, pitchCorrect: true, audioSource: '[aout]', mixFilter: '[0:2]volume=0.50[aout]' });
+    const silent = ed.slowMoPlan({ speed: 0.75, audioSource: null });
+    return /setpts=2\.0000\*PTS/.test(plan.filter) && /\[aout\]atempo=0\.5/.test(plan.filter)
+      && plan.audioLabel === '[a]' && silent.audioLabel === null;
+  })());
+  check('montage cut plan concat + silent fill + trims', (() => {
+    const plan = ed.montagePlan([
+      { duration: 60, hasAudio: true, trim: { start: 10, end: 40 } },
+      { duration: 30, hasAudio: false },
+    ], { transition: 'cut' });
+    return plan.totalDuration === 60 && /concat=n=2:v=1:a=1/.test(plan.filter)
+      && /anullsrc/.test(plan.filter) && /trim=start=10\.00:end=40\.00/.test(plan.filter);
+  })());
+  check('montage fade plan xfade offsets', (() => {
+    const plan = ed.montagePlan([
+      { duration: 10, hasAudio: true }, { duration: 10, hasAudio: true }, { duration: 10, hasAudio: true },
+    ], { transition: 'fade' });
+    return plan.totalDuration === 29 && /xfade=transition=fade:duration=0\.5:offset=9\.50/.test(plan.filter)
+      && /offset=19\.00/.test(plan.filter) && /acrossfade=d=0\.5/.test(plan.filter);
+  })());
+  check('montage rejects single clip', (() => { try { ed.montagePlan([{ duration: 5, hasAudio: true }]); return false; } catch { return true; } })());
+  check('slow-mo + montage UI wired', /id="exportSlowBtn"/.test(indexSrc) && /id="slowSpeed"/.test(indexSrc)
+    && /id="montageBtn"/.test(indexSrc) && /createMontage/.test(rendererSrc)
+    && /runSlowMo/.test(mainSrc) && /runMontage/.test(mainSrc) && /montage:/.test(preloadSrc));
   check('updater banner + settings wired', /id="updateBannerAction"/.test(indexSrc) && /updateBannerLater/.test(rendererSrc)
     && /wicked-update-dismissed/.test(rendererSrc) && /downloadUpdate\(\)/.test(rendererSrc)
     && /autoUpdateCheck:\$\('autoUpdateCheck'\)\.checked/.test(rendererSrc));
